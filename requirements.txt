@@ -16,6 +16,9 @@ jinja2>=3.1          # modèles des pages (phase3 pages_html)
 fastapi>=0.110
 uvicorn>=0.29
 
+# Mesure des performances (mesurer_chaine.py)
+psutil>=5.9
+
 # Tests
 pytest>=8.0
 httpx>=0.27          # client de test de l'API

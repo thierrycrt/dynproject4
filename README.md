@@ -71,6 +71,22 @@ python phase1_extraction_controle/evaluer_controles.py --source data/brut_erreur
 python phase2_transformation/evaluer_effet_mises_en_avant.py --source data/brut_erreurs --entrepot data/entrepot
 ```
 
+### 2 bis. Mesurer les performances de la chaîne
+
+`mesurer_chaine.py` lance les phases une par une et note, pour chacune, la durée et la mémoire maximum.
+Les résultats s'ajoutent à `mesures/mesures.csv` : une ligne par phase, avec la machine, le nombre de pharmacies
+et une étiquette pour la version mesurée. Les jeux de 100 ou 300 pharmacies se font avec le générateur `phase-0`
+(option `--processus` pour aller plus vite).
+
+```bash
+python mesurer_chaine.py --donnees data --etiquette v3-depart               # phases 1 -> 2 -> 3
+python mesurer_chaine.py --donnees data_100 --etiquette v3-depart           # autre jeu : data_100/brut
+python mesurer_chaine.py --donnees data --etiquette v3-depart --depuis 2    # phases 2 -> 3 seulement
+```
+
+Chaque phase tourne dans un processus Python à part, ce qui permet de mesurer sa mémoire seule.
+Aucune commande système n'est lancée.
+
 ### 3. Tableau de bord Streamlit
 
 ```bash
