@@ -1,3 +1,3 @@
-numpy>=1.26
+duckdb>=1.4     # accès limité aux dossiers autorisés
 pandas>=2.1
 pytest>=8.0

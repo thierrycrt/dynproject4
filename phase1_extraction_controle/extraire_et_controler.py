@@ -3,6 +3,7 @@
 
 Lit les fichiers de la phase 0 sans les modifier, corrige ce qui peut l'être,
 isole les retours clients et met en quarantaine les lignes fausses.
+Les gros fichiers sont traités mois par mois avec DuckDB : la mémoire utilisée reste limitée.
 
 Exemples :
     python phase1_extraction_controle/extraire_et_controler.py --source data/brut --sortie data/controle
@@ -10,6 +11,7 @@ Exemples :
 
 Sécurité :
   * les fichiers source sont lus, jamais modifiés (vérifié par empreinte SHA-256) ;
+  * DuckDB ne peut lire et écrire que dans --source et --sortie (réglage verrouillé) ;
   * pas d'accès réseau, pas de commande système ;
   * écriture uniquement dans --sortie, qui ne peut pas être dans --source ni le contenir ;
   * un dossier déjà rempli n'est vidé qu'avec --remplacer et s'il contient le fichier témoin de ce script.
@@ -68,10 +70,15 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur.add_argument("--date-extraction", type=dt.date.fromisoformat, default=dt.date.today(),
                          help="AAAA-MM-JJ ; une date après celle-ci est « dans le futur » (défaut : aujourd'hui)")
     lecteur.add_argument("--remplacer", action="store_true", help="refaire le contrôle dans un dossier existant")
+    lecteur.add_argument("--memoire-max-go", type=int, default=None,
+                         help="mémoire maximum de DuckDB, en Go (défaut : la moitié de la mémoire de l'ordinateur)")
     options = lecteur.parse_args(arguments)
+    if options.memoire_max_go is not None and options.memoire_max_go < 1:
+        raise SystemExit("Refus : --memoire-max-go doit être au moins 1.")
     verifier_dossiers(options.source, options.sortie, options.remplacer)
     print(f"Contrôle de {options.source.resolve()}")
-    manifeste = executer_phase1(options.source, options.sortie, options.date_extraction)
+    manifeste = executer_phase1(options.source, options.sortie, options.date_extraction,
+                                memoire_max_go=options.memoire_max_go)
     print(f"Terminé en {manifeste['duree_secondes']} s : {manifeste['lignes_propres']} lignes propres, "
           f"{manifeste['lignes_rejetees']} en quarantaine, {manifeste['lignes_isolees']} isolées, "
           f"{manifeste['valeurs_corrigees']} valeurs corrigées.")

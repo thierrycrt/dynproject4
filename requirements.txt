@@ -4,7 +4,7 @@
 # Données et calculs
 numpy>=1.26
 pandas>=2.1
-duckdb>=1.1
+duckdb>=1.4          # 1.4 : accès limité aux dossiers autorisés (phase 1)
 scikit-learn>=1.4    # prévision des ventes (phase 2)
 
 # Tableau de bord (phase 3)

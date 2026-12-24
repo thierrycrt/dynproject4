@@ -39,15 +39,16 @@ def fichiers_sql() -> list[Path]:
 
 
 def charger_et_transformer(dossier_propre: Path, base_de_travail: Path, afficher=print) -> None:
-    """Charge les CSV propres en texte, verrouille l'accès aux fichiers, puis lance les requêtes SQL."""
+    """Charge les fichiers Parquet propres, verrouille l'accès aux fichiers, puis lance les requêtes SQL."""
     connexion = duckdb.connect(str(base_de_travail))
     try:
         for nom_table in TABLES_SOURCE:
-            chemin = dossier_propre / f"{nom_table}.csv"
-            if not chemin.is_file():
-                raise FileNotFoundError(f"table propre absente : {chemin}")
-            # Tout est lu en texte : le typage est fait, de façon visible, dans 01_preparation.sql.
-            connexion.read_csv(str(chemin), sep=";", header=True, all_varchar=True).create(f"brut_{nom_table}")
+            dossier_table = dossier_propre / nom_table
+            if not any(dossier_table.glob("*.parquet")):
+                raise FileNotFoundError(f"table propre absente : {dossier_table}")
+            # Un fichier Parquet par mois. Les valeurs sont en texte :
+            # le typage est fait, de façon visible, dans 01_preparation.sql.
+            connexion.read_parquet(str(dossier_table / "*.parquet")).create(f"brut_{nom_table}")
         connexion.execute("SET enable_external_access = false")
         connexion.execute("SET lock_configuration = true")
         for fichier in fichiers_sql():

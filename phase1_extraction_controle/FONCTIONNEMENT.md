@@ -29,7 +29,8 @@ flowchart LR
 ```
 
 1. **Lecture** : tout est lu comme du texte. Rien n'est transformé en silence.
-   On garde le fichier, le numéro de ligne et le texte exact de chaque ligne.
+   On garde le fichier et le numéro de chaque ligne. Le texte exact est gardé seulement pour les lignes corrigées,
+   isolées ou rejetées.
 2. **Corrections** : la valeur est juste mais mal écrite. On corrige et on note la correction dans `corrections.csv`.
    * espaces en trop ;
    * code en minuscules (`ph0003` → `PH0003`) ;
@@ -47,6 +48,20 @@ flowchart LR
 Deux règles relient des tables : une réception ne peut pas dépasser la commande (SURLIVRAISON),
 et un ticket dont toutes les lignes sont rejetées est rejeté (TICKET_SANS_LIGNE_VALIDE).
 
+## Comment la mémoire reste limitée
+
+1. **Un fichier à la fois.** Chaque fichier mensuel est lu, corrigé et contrôlé seul, puis rangé dans `en_cours/`.
+2. **Les doublons.** Deux lignes identiques ont la même date, donc le même fichier : un fichier suffit.
+   Un même code peut aussi apparaître dans deux mois : on cherche d'abord les codes vus dans plusieurs mois,
+   puis on compare seulement ces lignes.
+3. **Les références.** On cherche d'abord le code dans le même mois, ce qui suffit presque toujours.
+   Le reste, par exemple une commande livrée le mois suivant, est cherché dans tous les mois.
+4. **Les arrêts tardifs** (doublons, références, règles entre tables) sont notés dans la table `arrets`.
+   La vue `suivi_<table>` donne le statut à jour de chaque ligne.
+5. Si la mémoire ne suffit pas, DuckDB écrit le surplus sur le disque, dans `en_cours/`.
+
+Une seule limite nouvelle : il faut un seul fichier par mois et par table. Sinon, la phase 1 s'arrête avec un message.
+
 ## L'ordre des tables
 
 Les tables sont contrôlées dans l'ordre de leurs dépendances :
@@ -58,5 +73,6 @@ Ainsi, quand on vérifie une référence, la table citée est déjà contrôlée
 * **Sur un jeu propre**, aucune ligne ne doit être arrêtée ni corrigée.
 * **Sur un jeu avec erreurs**, `evaluer_controles.py` compare chaque erreur injectée par la phase 0
   à ce que la phase 1 en a fait. Résultat actuel : 100 % des erreurs bien traitées, aucune fausse alerte.
+* **Avec la v3**, les résultats sont identiques : un test lance les deux versions et compare tout.
 * La phase 1 **ne lit jamais** la vérité terrain : un test vérifie que le résultat est identique sans elle.
 * Les fichiers source ne changent pas : leurs empreintes SHA-256 sont comparées avant et après.

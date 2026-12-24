@@ -14,7 +14,7 @@ flowchart LR
     E --> F[Parquet + CSV]
 ```
 
-1. **Chargement** : les CSV propres sont chargés en texte dans DuckDB.
+1. **Chargement** : les fichiers Parquet propres de la phase 1 sont chargés en texte dans DuckDB.
    Ensuite, DuckDB perd le droit de toucher aux fichiers.
 2. **Typage** (`01_preparation.sql`) : chaque colonne reçoit son type (date, entier, nombre), de façon visible.
 3. **Dimensions** (`02_dimensions.sql`) : calendrier, produits, pharmacies, fournisseurs, emplacements.

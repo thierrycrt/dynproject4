@@ -5,6 +5,8 @@ import datetime as dt
 import sys
 from pathlib import Path
 
+import duckdb
+import pandas as pd
 import pytest
 
 DOSSIER_PHASE1 = Path(__file__).resolve().parents[1]
@@ -21,6 +23,15 @@ DATE_EXTRACTION = dt.date(2026, 1, 15)
 
 def sans_message(message: str) -> None:
     """Remplace print pendant les tests."""
+
+
+def lire_propre(dossier_controle: Path, nom_table: str) -> pd.DataFrame:
+    """Lignes propres d'une table : un fichier Parquet par fichier source, lus dans l'ordre de leur nom."""
+    connexion = duckdb.connect()
+    fichiers = sorted((dossier_controle / "propre" / nom_table).glob("*.parquet"))
+    morceaux = [connexion.read_parquet(str(fichier)).df() for fichier in fichiers]
+    connexion.close()
+    return pd.concat(morceaux, ignore_index=True)
 
 
 @pytest.fixture(scope="session")

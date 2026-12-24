@@ -1,6 +1,7 @@
 """Tests du schéma en étoile et des analyses."""
 from __future__ import annotations
 
+import duckdb
 import pandas as pd
 import pytest
 
@@ -21,7 +22,8 @@ TABLES_ATTENDUES = {
 
 
 def lire_propre(chaine, table):
-    return pd.read_csv(chaine["controle"] / "propre" / f"{table}.csv", sep=";", dtype=str, keep_default_na=False)
+    dossier_table = chaine["controle"] / "propre" / table
+    return duckdb.read_parquet(str(dossier_table / "*.parquet")).df()
 
 
 def test_toutes_les_tables_produites(chaine):

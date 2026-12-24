@@ -9,7 +9,7 @@ Chaque phase ne lit que les sorties de la phase précédente. Chacune a son doss
 
 | Phase | Dossier | Rôle | État |
 |---|---|---|---|
-| 1 | `phase1_extraction_controle/` | Extraction et contrôle : corrections, valeurs manquantes, doublons, règles métier, quarantaine, rapport qualité | ✅ |
+| 1 | `phase1_extraction_controle/` | Extraction et contrôle avec DuckDB, mois par mois : corrections, valeurs manquantes, doublons, règles métier, quarantaine, rapport qualité | ✅ |
 | 2 | `phase2_transformation/` | Transformation en SQL : schéma en étoile, analyses (ABC, saisonnalité, effet des têtes de gondole, unités gratuites, stock) | ✅ |
 | 3 | `phase3_chargement_affichage/` | Chargement dans une base DuckDB et tableau de bord Streamlit (10 onglets) | ✅ |
 
@@ -54,7 +54,7 @@ Le tableau de bord et l'API lisent seulement la base : sans la phase 3, rien ne 
 Les mêmes phases, une par une :
 
 ```bash
-# Phase 1 : extraction et contrôle (data/brut -> data/controle), environ 2 min
+# Phase 1 : extraction et contrôle (data/brut -> data/controle) ; --memoire-max-go 8 pour limiter la mémoire
 python phase1_extraction_controle/extraire_et_controler.py --source data/brut --sortie data/controle --remplacer
 
 # Phase 2 : transformation (data/controle -> data/entrepot), environ 10 min sur le jeu complet
