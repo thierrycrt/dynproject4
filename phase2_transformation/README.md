@@ -75,6 +75,9 @@ Tables des analyses reprises de la V2 (fichiers `07_semaines*.sql`, puis Python)
 | `analyse_risque_rupture` | pharmacie × produit en stock : probabilité de rupture à 15, 30, 60 jours |
 | `analyse_risque_rupture_synthese` | pharmacie : compteurs de la tuile d'accueil |
 
+Risque de rupture : une commande reçue à 0 unité compte comme perdue. Après une commande perdue, la suivante l'est
+plus souvent : le calcul tient donc compte de la dernière livraison de chaque produit.
+
 ## Résultat sur le jeu complet
 
 32 tables. Mesures sur la même machine (4 cœurs, 15 Go de mémoire), avant et après le passage par lots et par processus :
@@ -98,7 +101,7 @@ Prévision (moyenne des 20 pharmacies, 26 semaines de test) : erreur (WAPE) du m
 * Pendant les requêtes SQL, DuckDB **n'a accès qu'au dossier `propre/`** de la phase 1 (réglages verrouillés) :
   des tests vérifient qu'une requête piégée est bloquée. Pendant les analyses en Python, il n'a accès à aucun fichier.
 * Les fichiers SQL ne contiennent aucune instruction d'accès aux fichiers (`COPY`, `ATTACH`, `read_csv`…) : vérifié par test.
-* La phase 2 ne lit jamais `_verite_terrain/` : seul le script d'évaluation l'utilise.
+* La phase 2 ne lit jamais `_verite_terrain/` : seuls les deux scripts d'évaluation l'utilisent.
 * Écriture uniquement dans `--sortie` ; un dossier rempli n'est vidé qu'avec `--remplacer` et s'il contient `RESULTAT_PHASE2.txt`.
 
 ## Organisation
@@ -107,6 +110,7 @@ Prévision (moyenne des 20 pharmacies, 26 semaines de test) : erreur (WAPE) du m
 |---|---|
 | `transformer.py` | point d'entrée, vérification des dossiers |
 | `evaluer_effet_mises_en_avant.py` | comparaison avec la vérité terrain |
+| `controler_predictions.py` | note les prévisions sur les pharmacies test `PH0000` et `PH9999` |
 | `transformation/execution.py` | exécution des SQL (certains lot par lot), export |
 | `transformation/base_de_travail.py` | base DuckDB : mémoire, dossiers autorisés, réglages verrouillés |
 | `transformation/calcul_par_pharmacie.py` | analyses en Python, une pharmacie à la fois, sur plusieurs cœurs |

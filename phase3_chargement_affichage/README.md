@@ -50,7 +50,7 @@ docker compose up tableau_de_bord           # http://127.0.0.1:8501
 | Prévision des ventes | demande prévue des 4 semaines à venir, par produit, manque estimé, qualité du modèle, CSV (V2) |
 | Qualité des données | résultat de la phase 1 : lignes lues, corrigées, isolées, en quarantaine |
 
-Filtres (barre de gauche) : pharmacies, période, pharmacie test (cachée par défaut).
+Filtres (barre de gauche) : pharmacies, période, pharmacies test (cachées par défaut).
 Les onglets repris de la V2 choisissent leur pharmacie parmi celles du filtre ; leurs calculs sont dans
 `pages_html/calculs.py` (mêmes chiffres que les pages HTML et que l'API), l'affichage dans `affichage/onglets_analyses.py`.
 Chaque graphique a une info-bulle au survol et un bouton « Voir les données ».

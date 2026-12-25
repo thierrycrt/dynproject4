@@ -5,6 +5,8 @@ Méthode (simulation de Monte-Carlo), pharmacie par pharmacie :
   2. Incertitude : écart-type des erreurs de cette prévision sur les semaines passées.
   3. Approvisionnement : commandes ouvertes + futures commandes selon la règle habituelle du produit
      (en semaines de couverture), avec un retard et un risque de non-livraison tirés de l'historique du fournisseur.
+     Une commande reçue à 0 unité est une commande perdue. Après une commande perdue, la suivante l'est plus souvent :
+     le risque dépend donc de la dernière livraison du produit.
   4. On simule SIMULATIONS scénarios jour par jour ; la probabilité de rupture à H jours est la part
      des scénarios où le stock atteint 0 avant H jours.
 
@@ -39,7 +41,7 @@ SEMAINES_NIVEAU = 8                   # fenêtre du niveau de demande récent
 RETARD_MAXIMUM_JOURS = 35             # au-delà, une commande non reçue est considérée perdue
 JOURS_SIMULES = max(HORIZONS) + 28    # + 4 semaines : la règle de commande regarde la demande à venir
 DEMANDE_PLANCHER_JOUR = 0.01
-FOURNISSEUR_INCONNU = {"taux_perte": 0.0, "retards": np.array([0])}
+FOURNISSEUR_INCONNU = {"taux_perte_apres_livraison": 0.0, "taux_perte_apres_perte": 0.0, "retards": np.array([0])}
 
 
 @dataclass
@@ -48,7 +50,7 @@ class Donnees:
 
     ventes      une ligne par produit et par semaine, avec les attributs du produit
     commandes   une ligne par produit commandé une semaine donnée (lignes regroupées)
-    receptions  une ligne par commande ci-dessus, reçue (date de la dernière livraison)
+    receptions  une ligne par commande ci-dessus, reçue (date de la dernière livraison, quantité reçue)
     """
     ventes: pd.DataFrame
     commandes: pd.DataFrame
@@ -113,19 +115,40 @@ def demande_prevue(donnees: Donnees, date_reference: pd.Timestamp) -> dict:
 
 # ---------- 2. Fournisseurs, commandes ouvertes, règle de commande ----------
 def fiabilite_fournisseurs(donnees: Donnees, date_reference: pd.Timestamp) -> dict:
-    """Retards observés (jours) et taux de non-livraison, par fournisseur."""
-    recues = donnees.receptions[["numero_commande", "semaine_reception"]]
-    commandes = donnees.commandes.drop(columns=["semaine_reception"], errors="ignore").merge(
+    """Retards observés (jours) et taux de non-livraison, par fournisseur.
+
+    Deux taux : quand la commande précédente du produit a été livrée, et quand elle a été perdue.
+    """
+    recues = donnees.receptions[["numero_commande", "semaine_reception", "quantite_recue"]]
+    commandes = donnees.commandes.drop(columns=["semaine_reception", "quantite_recue"], errors="ignore").merge(
         recues, on="numero_commande", how="left")
     commandes["retard_jours"] = (commandes["semaine_reception"] - commandes["date_reception_prevue"]).dt.days.clip(lower=0)
     # On ne juge que les commandes dont l'échéance est largement passée.
     jugeables = commandes[commandes["date_reception_prevue"] < date_reference - pd.Timedelta(days=RETARD_MAXIMUM_JOURS)]
+    jugeables = jugeables.sort_values(["code_produit", "semaine_commande"])
+    # Jamais reçue, ou reçue à 0 unité : la commande est perdue.
+    jugeables["est_perdue"] = jugeables["quantite_recue"].fillna(0) <= 0
+    jugeables["precedente_est_perdue"] = (jugeables.groupby("code_produit")["est_perdue"].shift(1)
+                                          .fillna(False).astype(bool))
     fiabilite = {}
     for code_fournisseur, groupe in jugeables.groupby("code_fournisseur"):
-        retards = groupe["retard_jours"].dropna().to_numpy().astype(int)
-        fiabilite[code_fournisseur] = {"taux_perte": float(groupe["semaine_reception"].isna().mean()),
-                                       "retards": retards if len(retards) else np.array([0])}
+        retards = groupe.loc[~groupe["est_perdue"], "retard_jours"].to_numpy().astype(int)
+        apres_livraison = groupe.loc[~groupe["precedente_est_perdue"], "est_perdue"]
+        apres_perte = groupe.loc[groupe["precedente_est_perdue"], "est_perdue"]
+        taux_apres_livraison = float(apres_livraison.mean()) if len(apres_livraison) else 0.0
+        fiabilite[code_fournisseur] = {
+            "taux_perte_apres_livraison": taux_apres_livraison,
+            "taux_perte_apres_perte": float(apres_perte.mean()) if len(apres_perte) else taux_apres_livraison,
+            "retards": retards if len(retards) else np.array([0])}
     return fiabilite
+
+
+def produits_a_derniere_livraison_vide(donnees: Donnees) -> set[str]:
+    """Produits dont la dernière réception connue est à 0 unité : le fournisseur est sans doute en rupture."""
+    recues = donnees.commandes[["numero_commande", "code_produit", "semaine_commande"]].merge(
+        donnees.receptions[["numero_commande", "quantite_recue"]], on="numero_commande")
+    dernieres = recues.sort_values("semaine_commande").groupby("code_produit").tail(1)
+    return set(dernieres.loc[dernieres["quantite_recue"] <= 0, "code_produit"])
 
 
 def commandes_ouvertes(donnees: Donnees, date_reference: pd.Timestamp) -> dict[str, list[tuple[float, int]]]:
@@ -167,26 +190,32 @@ def politique_de_commande(ventes: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------- 3. Simulation ----------
-def tirer_livraison(fiabilite: dict, jour_prevu: int, nombre_scenarios: int, generateur: np.random.Generator):
-    """Jour d'arrivée simulé (retard historique) et booléen « livrée »."""
+def tirer_livraison(fiabilite: dict, jour_prevu: int, precedente_est_perdue: np.ndarray,
+                    generateur: np.random.Generator):
+    """Jour d'arrivée simulé (retard historique) et booléen « livrée », pour chaque scénario."""
+    nombre_scenarios = len(precedente_est_perdue)
     retards = fiabilite["retards"]
     if jour_prevu < 0:                          # déjà en retard : retard au moins égal
         retards = retards[retards >= -jour_prevu]
         if len(retards) == 0:
             retards = np.array([-jour_prevu + 7])
     jour = jour_prevu + generateur.choice(retards, size=nombre_scenarios)
-    livree = generateur.random(nombre_scenarios) >= fiabilite["taux_perte"]
+    taux_perte = np.where(precedente_est_perdue, fiabilite["taux_perte_apres_perte"],
+                          fiabilite["taux_perte_apres_livraison"])
+    livree = generateur.random(nombre_scenarios) >= taux_perte
     return np.maximum(jour, 0), livree
 
 
 def simuler_produit(stock_depart, demande_par_jour, ecart_type_semaine, commandes, fiabilite,
-                    nombre_scenarios, generateur, regle=None, delai_jours=14, colis=1):
+                    nombre_scenarios, generateur, regle=None, delai_jours=14, colis=1,
+                    derniere_livraison_vide=False):
     """Simule nombre_scenarios trajectoires de stock, jour par jour.
 
     commandes : commandes ouvertes du produit, liste de (quantité, jour d'arrivée prévu) ;
     regle=None : scénario « sans nouvelle commande » ;
     regle=(couverture_declenchement, couverture_visee) : chaque lundi, si la couverture prévue est sous le seuil,
-    on recommande jusqu'à la couverture visée (arrondi au colis).
+    on recommande jusqu'à la couverture visée (arrondi au colis) ;
+    derniere_livraison_vide : la dernière réception du produit était à 0 unité.
     Rend (probabilité de rupture par horizon, jour médian de la première rupture).
     """
     horizon_maximum = max(HORIZONS)
@@ -203,9 +232,13 @@ def simuler_produit(stock_depart, demande_par_jour, ecart_type_semaine, commande
     livre = np.zeros((horizon_maximum + 1, nombre_scenarios))            # quantités réellement reçues
     sortie_en_cours = np.zeros((horizon_maximum + 1, nombre_scenarios))  # quantités qui quittent l'en-cours
     scenarios = np.arange(nombre_scenarios)
+    precedente_est_perdue = np.full(nombre_scenarios, derniere_livraison_vide)
 
     def planifier(quantite, jour_prevu):
-        jour, est_livree = tirer_livraison(fiabilite, jour_prevu, nombre_scenarios, generateur)
+        jour, est_livree = tirer_livraison(fiabilite, jour_prevu, precedente_est_perdue, generateur)
+        # Mémoire de chaque scénario, seulement là où une commande est passée.
+        a_commande = np.broadcast_to(quantite > 0, nombre_scenarios)
+        precedente_est_perdue[a_commande] = ~est_livree[a_commande]
         jour = np.minimum(jour, horizon_maximum)
         # Chaque scénario apparaît une seule fois : l'addition directe est exacte.
         livre[jour, scenarios] += quantite * est_livree
@@ -261,6 +294,7 @@ def calculer_risques(donnees: Donnees, date_reference: pd.Timestamp | None = Non
     fiabilite = fiabilite_fournisseurs(donnees, date_reference)
     ouvertes = commandes_ouvertes(donnees, date_reference)
     regles = politique_de_commande(donnees.ventes)
+    livraisons_vides = produits_a_derniere_livraison_vide(donnees)
 
     etat = donnees.ventes[donnees.ventes["semaine"] == derniere_semaine].set_index("code_produit")
     deja_en_rupture = etat["stock_fin"] <= 0
@@ -277,7 +311,8 @@ def calculer_risques(donnees: Donnees, date_reference: pd.Timestamp | None = Non
         commun = dict(stock_depart=produit["stock_fin"], demande_par_jour=demande_par_jour,
                       ecart_type_semaine=ecart_type, commandes=commandes_du_produit,
                       fiabilite=fiabilite.get(produit["code_fournisseur"], FOURNISSEUR_INCONNU),
-                      nombre_scenarios=nombre_scenarios, generateur=generateur)
+                      nombre_scenarios=nombre_scenarios, generateur=generateur,
+                      derniere_livraison_vide=code_produit in livraisons_vides)
         probas_sans_commande = simuler_produit(**commun)[0] if sans_commande else {}
         probas, jour_median = simuler_produit(
             **commun, regle=regles_par_produit.get(code_produit, regle_mediane),
@@ -347,7 +382,8 @@ def lire_donnees(connexion, code_pharmacie: str) -> Donnees:
     # La semaine de réception sert à mesurer les retards (comme en V2).
     commandes["semaine_reception"] = commandes["date_reception"] - pd.to_timedelta(
         commandes["date_reception"].dt.day_of_week, unit="D")
-    receptions = commandes[commandes["est_recue"]][["numero_commande", "semaine_reception"]].reset_index(drop=True)
+    receptions = commandes[commandes["est_recue"]][["numero_commande", "semaine_reception", "quantite_recue"]].reset_index(
+        drop=True)
     return Donnees(ventes=ventes, commandes=commandes, receptions=receptions)
 
 

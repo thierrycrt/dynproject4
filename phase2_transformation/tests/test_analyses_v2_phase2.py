@@ -145,7 +145,7 @@ def test_previsions_produites(requete):
 
 
 # ---------------- risque de rupture ----------------
-FIABLE = {"taux_perte": 0.0, "retards": np.array([0])}
+FIABLE = {"taux_perte_apres_livraison": 0.0, "taux_perte_apres_perte": 0.9, "retards": np.array([0])}
 
 
 def simuler(stock_depart, demande_jour=10.0, ecart_type=5.0, commandes=(), **options):
@@ -175,6 +175,39 @@ def test_une_livraison_attendue_reduit_le_risque():
     sans, _ = simuler(150)
     avec, _ = simuler(150, commandes=commande)
     assert avec[30] < sans[30]
+
+
+def test_une_derniere_livraison_vide_augmente_le_risque():
+    """La commande attendue sera sans doute perdue elle aussi."""
+    commande = [(500, 3)]
+    normale, _ = simuler(60, commandes=commande)
+    apres_livraison_vide, _ = simuler(60, commandes=commande, derniere_livraison_vide=True)
+    assert normale[15] < 0.05 and apres_livraison_vide[15] > 0.85
+
+
+def commandes_un_produit(quantites_recues: list[float]) -> risque_rupture.Donnees:
+    """Une commande de 30 unités par semaine. NaN = jamais reçue."""
+    semaines = pd.date_range("2025-01-06", periods=len(quantites_recues), freq="7D")
+    commandes = pd.DataFrame({
+        "numero_commande": [f"P1-{semaine:%Y%m%d}" for semaine in semaines], "code_produit": "P1",
+        "code_fournisseur": "F1", "semaine_commande": semaines, "quantite_commandee": 30,
+        "date_reception_prevue": semaines + pd.Timedelta(days=3), "semaine_reception": semaines,
+        "quantite_recue": quantites_recues})
+    receptions = commandes.dropna(subset=["quantite_recue"])[["numero_commande", "semaine_reception", "quantite_recue"]]
+    return risque_rupture.Donnees(ventes=pd.DataFrame(), commandes=commandes, receptions=receptions)
+
+
+def test_une_reception_a_zero_est_une_commande_perdue():
+    donnees = commandes_un_produit([30, 30, 0, 0, np.nan, 30, 30, 30])
+    fiabilite = risque_rupture.fiabilite_fournisseurs(donnees, pd.Timestamp("2025-12-01"))["F1"]
+    # Après une livraison : 1 perte sur 5 commandes. Après une perte : 2 pertes sur 3.
+    assert fiabilite["taux_perte_apres_livraison"] == pytest.approx(1 / 5)
+    assert fiabilite["taux_perte_apres_perte"] == pytest.approx(2 / 3)
+
+
+def test_derniere_livraison_vide():
+    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([30, 0, np.nan])) == {"P1"}
+    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([0, 30, np.nan])) == set()
 
 
 def test_risques_de_la_chaine(requete):

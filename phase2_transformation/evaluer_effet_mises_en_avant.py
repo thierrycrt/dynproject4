@@ -6,7 +6,7 @@ ventes pendant la diffusion / ventes qu'on aurait eues sans elle.
 Il est un peu plus faible que l'effet « nominal » tiré par la phase 0,
 à cause de la montée en puissance des deux premiers jours et des ruptures de stock.
 
-Ce script est le seul de la phase 2 à lire _verite_terrain.
+Avec controler_predictions.py, c'est le seul script de la phase 2 à lire _verite_terrain.
 
 Exemple :
     python phase2_transformation/evaluer_effet_mises_en_avant.py --source data/brut --entrepot data/entrepot
@@ -20,9 +20,11 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+CODES_PHARMACIES_TEST = ("PH0000", "PH9999")
+
 
 def evaluer(dossier_source: Path, dossier_entrepot: Path) -> pd.DataFrame:
-    """Une ligne par groupe (pharmacies réelles / pharmacie test × exposition)."""
+    """Une ligne par groupe (pharmacies réelles / pharmacies test × exposition)."""
     chemin_verite = dossier_source / "_verite_terrain" / "effet_reel_diffusions.csv"
     if not chemin_verite.is_file():
         raise SystemExit(f"Vérité terrain absente : {chemin_verite}")
@@ -35,7 +37,7 @@ def evaluer(dossier_source: Path, dossier_entrepot: Path) -> pd.DataFrame:
         connexion.close()
     comparaison = estimations.merge(verite, on="code_diffusion", how="inner")
     comparaison["groupe"] = comparaison.code_pharmacie.map(
-        lambda code: "pharmacie test" if code == "PH0000" else "pharmacies réelles")
+        lambda code: "pharmacies test" if code in CODES_PHARMACIES_TEST else "pharmacies réelles")
 
     lignes = []
     for (groupe, exposition), diffusions in comparaison.groupby(["groupe", "exposition"]):
@@ -49,7 +51,7 @@ def evaluer(dossier_source: Path, dossier_entrepot: Path) -> pd.DataFrame:
                                          / diffusions.ventes_attendues_sans_mise_en_avant.sum(), 3),
             "effet_realise_verite": round(diffusions.quantite_vendue_pendant.sum() / poids.sum(), 3),
             "effet_nominal_verite": round((poids * diffusions.effet_reel).sum() / poids.sum(), 3),
-            # Pas de corrélation si l'effet réel est le même partout (pharmacie test).
+            # Pas de corrélation si l'effet réel est le même partout (pharmacies test).
             "correlation_par_diffusion": round(avec_estimation.effet_estime.corr(avec_estimation.effet_reel), 3)
             if len(avec_estimation) > 2 and avec_estimation.effet_reel.nunique() > 1 else None,
         })

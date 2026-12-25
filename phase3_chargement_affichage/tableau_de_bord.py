@@ -22,7 +22,6 @@ from affichage.requetes import Filtres  # noqa: E402
 
 DOSSIER_PROJET = Path(__file__).resolve().parent.parent
 CHEMIN_BASE = Path(os.environ.get("DYNPROJECT_BASE", DOSSIER_PROJET / "data" / "dynproject3.duckdb"))
-CODE_PHARMACIE_TEST = "PH0000"
 # Au-delà, le graphique par pharmacie serait illisible : il montre les plus gros chiffres d'affaires.
 PHARMACIES_MAXIMUM_DU_GRAPHIQUE = 30
 
@@ -58,9 +57,9 @@ def voir_les_donnees(tableau, titre: str = "Voir les données") -> None:
 def barre_laterale(connexion) -> Filtres:
     st.sidebar.header("Filtres")
     pharmacies = requetes.liste_pharmacies(connexion)
-    avec_test = st.sidebar.checkbox("Inclure la pharmacie test PH0000", value=False)
+    avec_test = st.sidebar.checkbox("Inclure les pharmacies test (PH0000, PH9999)", value=False)
     if not avec_test:
-        pharmacies = pharmacies[pharmacies.code_pharmacie != CODE_PHARMACIE_TEST]
+        pharmacies = pharmacies[~pharmacies.est_pharmacie_test]
     libelles = {ligne.code_pharmacie: f"{ligne.code_pharmacie} — {ligne.nom_pharmacie} ({ligne.ville})"
                 for ligne in pharmacies.itertuples()}
     choisies = st.sidebar.multiselect("Pharmacies", options=list(libelles), format_func=lambda code: libelles[code],

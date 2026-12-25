@@ -60,6 +60,25 @@ def test_choix_d_un_autre_produit_et_d_un_autre_emplacement(application):
     assert not application.exception
 
 
+def test_pharmacies_test_cachees_par_defaut(chaine, tmp_path, monkeypatch):
+    """PH0000 et PH9999 n'apparaissent dans le filtre que si on coche la case."""
+    base = tmp_path / "deux_pharmacies_test.duckdb"
+    shutil.copy(chaine["base"], base)
+    with duckdb.connect(str(base)) as connexion:
+        connexion.execute("""
+            INSERT INTO dim_pharmacie BY NAME
+            SELECT * REPLACE ('PH9999' AS code_pharmacie) FROM dim_pharmacie WHERE code_pharmacie = 'PH0000'""")
+    monkeypatch.setenv("DYNPROJECT_BASE", str(base))
+    application_test = AppTest.from_file(FICHIER_TABLEAU, default_timeout=60)
+    application_test.run()
+    choix_sans_test = " ".join(application_test.sidebar.multiselect[0].options)
+    assert "PH0001" in choix_sans_test and "PH0000" not in choix_sans_test and "PH9999" not in choix_sans_test
+    application_test.sidebar.checkbox[0].check().run()
+    choix_avec_test = " ".join(application_test.sidebar.multiselect[0].options)
+    assert "PH0000" in choix_avec_test and "PH9999" in choix_avec_test
+    assert not application_test.exception
+
+
 def test_base_absente(tmp_path, monkeypatch):
     monkeypatch.setenv("DYNPROJECT_BASE", str(tmp_path / "absente.duckdb"))
     application_test = AppTest.from_file(FICHIER_TABLEAU, default_timeout=30)

@@ -55,7 +55,9 @@ SELECT achats.code_pharmacie, achats.code_produit,
        SUM(achats.quantite_commandee)                                            AS quantite_commandee,
        MAX(achats.date_commande + fournisseurs.delai_livraison_jours)            AS date_reception_prevue,
        BOOL_AND(achats.date_reception IS NOT NULL)                               AS est_recue,
-       MAX(achats.date_reception)                                                AS date_reception
+       MAX(achats.date_reception)                                                AS date_reception,
+       -- 0 = le fournisseur n'a rien livré : la commande est perdue.
+       SUM(COALESCE(achats.quantite_recue, 0))                                   AS quantite_recue
 FROM fait_achats AS achats
 JOIN dim_fournisseur AS fournisseurs ON fournisseurs.code_fournisseur = achats.code_fournisseur
 JOIN dim_assortiment AS assortiment ON assortiment.code_pharmacie = achats.code_pharmacie
