@@ -21,7 +21,9 @@ flowchart LR
 3. Pour chaque table, on vérifie que le nombre de lignes est celui annoncé par la phase 2.
 4. On ajoute le résumé qualité de la phase 1 et la date du chargement.
 5. Si tout est bon, la nouvelle base **remplace l'ancienne d'un seul coup**.
-   En cas d'erreur, l'ancienne base n'est pas touchée.
+   En cas d'erreur, l'ancienne base n'est pas touchée, et la base incomplète est effacée.
+
+La mémoire de DuckDB est limitée à 4 Go : les tables sont copiées par morceaux, quelle que soit leur taille.
 
 Pourquoi DuckDB ? C'est une base dans un simple fichier : rien à installer ni à administrer,
 et elle fonctionne pareil sous Linux et sous Windows. Elle est très rapide pour les calculs d'analyse.
@@ -31,6 +33,7 @@ et elle fonctionne pareil sous Linux et sous Windows. Elle est très rapide pour
 * **Une connexion en lecture seule**, ouverte une fois pour toutes.
 * **Les filtres** (pharmacies, période) sont transmis aux requêtes en paramètres `?`.
   Une valeur bizarre, même écrite comme du SQL, reste une simple valeur.
+* **Les noms des pharmacies** sont lus en une seule requête et gardés en mémoire jusqu'au prochain chargement.
 * **Les requêtes** sont toutes dans `affichage/requetes.py` : une fonction par besoin, faciles à relire.
 * **Les graphiques** sont dans `affichage/graphiques.py` :
   * une seule couleur quand il n'y a qu'une série ;

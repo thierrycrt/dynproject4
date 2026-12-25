@@ -52,6 +52,18 @@ def test_echec_laisse_l_ancienne_base_intacte(chaine, tmp_path):
     with pytest.raises(ValueError, match="dim_produit"):
         charger_base(entrepot_abime, None, base, afficher=sans_message)
     assert base.read_bytes() == contenu_avant
+    # La base incomplète est effacée : sur un gros jeu, elle occuperait des dizaines de Go.
+    assert [fichier.name for fichier in tmp_path.glob("base.duckdb*")] == ["base.duckdb"]
+
+
+def test_memoire_du_chargement_limitee(chaine, tmp_path):
+    """Avec 1 Go au maximum, la base contient les mêmes lignes."""
+    base = tmp_path / "base.duckdb"
+    charger_base(chaine["entrepot"], chaine["controle"], base, afficher=sans_message, memoire_max_go=1)
+    requete = "SELECT * FROM fait_ventes_jour ORDER BY ALL"
+    with duckdb.connect(str(base), read_only=True) as limitee, \
+            duckdb.connect(str(chaine["base"]), read_only=True) as habituelle:
+        assert limitee.execute(requete).fetchall() == habituelle.execute(requete).fetchall()
 
 
 # --- Requêtes ---------------------------------------------------------------------

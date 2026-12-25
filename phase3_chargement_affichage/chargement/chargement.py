@@ -2,6 +2,8 @@
 
 La base est d'abord construite dans un fichier temporaire, vérifiée, puis mise à sa place.
 Le tableau de bord ne voit donc jamais une base à moitié chargée.
+
+Mémoire : DuckDB est limité à 4 Go (réglable), même si les tables sont plus grosses.
 """
 from __future__ import annotations
 
@@ -16,6 +18,9 @@ import duckdb
 FORMAT_NOM_TABLE = re.compile(r"^[a-z_]{1,60}$")
 # Fichiers de la phase 1 chargés pour l'onglet « qualité des données ».
 FICHIERS_QUALITE = {"qualite_par_table": "resume_par_table.csv", "qualite_par_regle": "resume_par_regle.csv"}
+# Copier les tables demande peu de mémoire : 4 Go suffisent, même pour des centaines de millions de lignes.
+# Sans limite, DuckDB prend jusqu'à 80 % de la mémoire de l'ordinateur, sans aller plus vite.
+MEMOIRE_PAR_DEFAUT_GO = 4
 
 
 def tables_de_l_entrepot(dossier_entrepot: Path) -> dict[str, Path]:
@@ -30,18 +35,27 @@ def tables_de_l_entrepot(dossier_entrepot: Path) -> dict[str, Path]:
     return tables
 
 
-def charger_base(dossier_entrepot: Path, dossier_controle: Path | None, chemin_base: Path, afficher=print) -> dict:
+def effacer_base_temporaire(chemin_temporaire: Path) -> None:
+    """Efface la base en construction et son journal."""
+    chemin_temporaire.unlink(missing_ok=True)
+    Path(str(chemin_temporaire) + ".wal").unlink(missing_ok=True)
+
+
+def charger_base(dossier_entrepot: Path, dossier_controle: Path | None, chemin_base: Path, afficher=print,
+                 memoire_max_go: int = MEMOIRE_PAR_DEFAUT_GO) -> dict:
     """Construit la base complète et renvoie un résumé du chargement."""
     heure_depart = time.time()
     dossier_entrepot = Path(dossier_entrepot).resolve()
     chemin_base = Path(chemin_base).resolve()
     chemin_temporaire = chemin_base.with_name(chemin_base.name + ".en_cours")
-    chemin_temporaire.unlink(missing_ok=True)
+    effacer_base_temporaire(chemin_temporaire)
     tables = tables_de_l_entrepot(dossier_entrepot)
     manifeste_phase2 = json.loads((dossier_entrepot / "manifeste.json").read_text(encoding="utf-8"))
 
     connexion = duckdb.connect(str(chemin_temporaire))
+    chargement_complet = False
     try:
+        connexion.execute(f"SET memory_limit = '{int(memoire_max_go)}GB'")
         for nom_table, fichier in tables.items():
             connexion.read_parquet(str(fichier)).create(nom_table)
             nombre_lignes = connexion.sql(f"SELECT COUNT(*) FROM {nom_table}").fetchall()[0][0]
@@ -65,8 +79,12 @@ def charger_base(dossier_entrepot: Path, dossier_controle: Path | None, chemin_b
                 date_chargement TIMESTAMP, dossier_entrepot VARCHAR, nombre_tables INTEGER)""")
         connexion.execute("INSERT INTO informations_chargement VALUES (?, ?, ?)",
                           [dt.datetime.now().replace(microsecond=0), str(dossier_entrepot), len(tables)])
+        chargement_complet = True
     finally:
         connexion.close()
+        # En cas d'échec, la base incomplète est effacée : elle peut occuper des dizaines de Go.
+        if not chargement_complet:
+            effacer_base_temporaire(chemin_temporaire)
 
     # La nouvelle base remplace l'ancienne d'un seul coup.
     chemin_temporaire.replace(chemin_base)

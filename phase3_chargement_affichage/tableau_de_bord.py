@@ -23,6 +23,8 @@ from affichage.requetes import Filtres  # noqa: E402
 DOSSIER_PROJET = Path(__file__).resolve().parent.parent
 CHEMIN_BASE = Path(os.environ.get("DYNPROJECT_BASE", DOSSIER_PROJET / "data" / "dynproject3.duckdb"))
 CODE_PHARMACIE_TEST = "PH0000"
+# Au-delà, le graphique par pharmacie serait illisible : il montre les plus gros chiffres d'affaires.
+PHARMACIES_MAXIMUM_DU_GRAPHIQUE = 30
 
 
 def euros(valeur) -> str:
@@ -96,9 +98,13 @@ def onglet_vue_ensemble(connexion, filtres: Filtres) -> None:
     with droite:
         st.subheader("Par pharmacie")
         par_pharmacie = requetes.comparaison_pharmacies(connexion, filtres)
-        st.altair_chart(graphiques.barres_horizontales(par_pharmacie, "chiffre_affaires_ttc", "pharmacie", "CA TTC (€)",
-                                                       infos=["panier_moyen_ttc", "tickets_par_jour"]),
+        premieres_pharmacies = par_pharmacie.head(PHARMACIES_MAXIMUM_DU_GRAPHIQUE)     # déjà triées par CA
+        st.altair_chart(graphiques.barres_horizontales(premieres_pharmacies, "chiffre_affaires_ttc", "pharmacie",
+                                                       "CA TTC (€)", infos=["panier_moyen_ttc", "tickets_par_jour"]),
                         width="stretch")
+        if len(par_pharmacie) > PHARMACIES_MAXIMUM_DU_GRAPHIQUE:
+            st.caption(f"Les {PHARMACIES_MAXIMUM_DU_GRAPHIQUE} premières pharmacies sur {nombre(len(par_pharmacie))}. "
+                       "La liste complète est dans « Voir les données ».")
         voir_les_donnees(par_pharmacie)
 
 

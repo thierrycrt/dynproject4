@@ -1,10 +1,14 @@
 """Tests du tableau de bord, sans navigateur (outil de test de Streamlit)."""
 from __future__ import annotations
 
+import shutil
+
+import duckdb
 import pytest
 from streamlit.testing.v1 import AppTest
 
 from conftest import DOSSIER_PHASE3
+from pages_html import calculs
 
 FICHIER_TABLEAU = str(DOSSIER_PHASE3 / "tableau_de_bord.py")
 
@@ -60,3 +64,48 @@ def test_base_absente(tmp_path, monkeypatch):
     application_test = AppTest.from_file(FICHIER_TABLEAU, default_timeout=30)
     application_test.run()
     assert "Base introuvable" in application_test.error[0].value
+
+
+def test_noms_des_pharmacies_en_une_requete(chaine):
+    """Les noms lus en une fois sont les mêmes que ceux lus un par un."""
+    with duckdb.connect(str(chaine["base"]), read_only=True) as connexion:
+        noms = calculs.noms_des_pharmacies(connexion)
+        assert len(noms) == 4
+        assert noms == {code: calculs.nom_de_la_pharmacie(connexion, code) for code in noms}
+
+
+@pytest.fixture
+def base_deux_mille_pharmacies(chaine, tmp_path):
+    """La base d'essai, avec 2 000 pharmacies de plus, qui ont chacune un mois de ventes."""
+    base = tmp_path / "deux_mille.duckdb"
+    shutil.copy(chaine["base"], base)
+    with duckdb.connect(str(base)) as connexion:
+        connexion.execute("""
+            INSERT INTO dim_pharmacie BY NAME
+            SELECT * EXCLUDE (numero) REPLACE ('PH' || CAST(1000 + numero AS VARCHAR) AS code_pharmacie)
+            FROM (SELECT * FROM dim_pharmacie WHERE code_pharmacie = 'PH0001'), range(2000) AS serie(numero)""")
+        connexion.execute("""
+            INSERT INTO analyse_tickets_mensuels BY NAME
+            SELECT * EXCLUDE (numero) REPLACE ('PH' || CAST(1000 + numero AS VARCHAR) AS code_pharmacie)
+            FROM (SELECT * FROM analyse_tickets_mensuels WHERE code_pharmacie = 'PH0001' ORDER BY mois LIMIT 1),
+                 range(2000) AS serie(numero)""")
+    return base
+
+
+def test_deux_mille_pharmacies(base_deux_mille_pharmacies, monkeypatch):
+    """Le nombre de requêtes ne dépend pas du nombre de pharmacies, et le graphique reste lisible."""
+    monkeypatch.setenv("DYNPROJECT_BASE", str(base_deux_mille_pharmacies))
+    requetes_de_noms = []
+    nom_d_origine = calculs.nom_de_la_pharmacie
+    monkeypatch.setattr(calculs, "nom_de_la_pharmacie",
+                        lambda connexion, code: requetes_de_noms.append(code) or nom_d_origine(connexion, code))
+    application_test = AppTest.from_file(FICHIER_TABLEAU, default_timeout=120)
+    application_test.run()
+    assert not application_test.exception
+    assert len(application_test.selectbox(key="produit_pharmacie").options) == 2003
+    assert requetes_de_noms == []
+    assert any("Les 30 premières pharmacies sur 2 003" in texte.value for texte in application_test.caption)
+
+
+def test_peu_de_pharmacies_toutes_dans_le_graphique(application):
+    assert not any("premières pharmacies sur" in texte.value for texte in application.caption)

@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from chargement.chargement import charger_base  # noqa: E402
+from chargement.chargement import MEMOIRE_PAR_DEFAUT_GO, charger_base  # noqa: E402
 
 
 def verifier_chemins(entrepot: Path, base: Path, remplacer: bool) -> None:
@@ -42,10 +42,14 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur.add_argument("--controle", type=Path, help="dossier de sortie de la phase 1 (pour l'onglet qualité)")
     lecteur.add_argument("--base", type=Path, required=True, help="fichier de base DuckDB à créer (.duckdb)")
     lecteur.add_argument("--remplacer", action="store_true", help="reconstruire une base existante")
+    lecteur.add_argument("--memoire-max-go", type=int, default=MEMOIRE_PAR_DEFAUT_GO,
+                         help=f"mémoire maximale de DuckDB, en Go (défaut : {MEMOIRE_PAR_DEFAUT_GO})")
     options = lecteur.parse_args(arguments)
+    if options.memoire_max_go < 1:
+        raise SystemExit("Refus : --memoire-max-go doit être au moins 1.")
     verifier_chemins(options.entrepot, options.base, options.remplacer)
     print(f"Chargement de {options.entrepot.resolve()}")
-    resume = charger_base(options.entrepot, options.controle, options.base)
+    resume = charger_base(options.entrepot, options.controle, options.base, memoire_max_go=options.memoire_max_go)
     print(f"Terminé en {resume['duree_secondes']} s : {resume['tables']} tables dans {resume['base']}")
     print("Tableau de bord : streamlit run phase3_chargement_affichage/tableau_de_bord.py --server.address 127.0.0.1")
     return 0

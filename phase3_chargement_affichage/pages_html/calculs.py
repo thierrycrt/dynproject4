@@ -506,6 +506,12 @@ def nom_de_la_pharmacie(connexion, code_pharmacie: str) -> str:
     return f"{code_pharmacie} · {ligne['nom_pharmacie']} ({ligne['ville']})"
 
 
+def noms_des_pharmacies(connexion) -> dict[str, str]:
+    """Le nom affiché de toutes les pharmacies, en une seule requête : {code: « PH0001 · Pharmacie… (Lyon) »}."""
+    return {ligne.code_pharmacie: f"{ligne.code_pharmacie} · {ligne.nom_pharmacie} ({ligne.ville})"
+            for ligne in pharmacies(connexion).itertuples()}
+
+
 def produit_le_plus_mis_en_avant(connexion, code_pharmacie: str) -> str:
     """Le produit de la pharmacie qui a le plus de diffusions (produit par défaut de la page 1)."""
     return str(produits_de_la_pharmacie(connexion, code_pharmacie, None, 1)["code_produit"].iloc[0])

@@ -52,9 +52,15 @@ def tables_presentes(connexion, tables: tuple[str, ...]) -> bool:
     return True
 
 
-def choisir_pharmacie(connexion, codes_pharmacies: tuple[str, ...], cle: str, colonne=st) -> str:
+@st.cache_data(show_spinner=False)
+def noms_des_pharmacies(_connexion, version: str) -> dict[str, str]:
+    """Tous les noms en une requête, gardés en mémoire : une requête par pharmacie serait trop lente."""
+    return calculs.noms_des_pharmacies(_connexion)
+
+
+def choisir_pharmacie(connexion, codes_pharmacies: tuple[str, ...], version: str, cle: str, colonne=st) -> str:
     # format_func : un code inconnu reste affiché tel quel (jamais « None »).
-    noms = {code: calculs.nom_de_la_pharmacie(connexion, code) for code in codes_pharmacies}
+    noms = noms_des_pharmacies(connexion, version)
     return colonne.selectbox("Pharmacie", options=list(codes_pharmacies), key=cle,
                              format_func=lambda code: noms.get(code, code))
 
@@ -97,7 +103,7 @@ def onglet_moyenne_ventes_produit(connexion, codes_pharmacies: tuple[str, ...], 
     if not tables_presentes(connexion, TABLES_MISES_EN_AVANT):
         return
     gauche, milieu, droite = st.columns([2, 3, 1])
-    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, "produit_pharmacie", gauche)
+    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "produit_pharmacie", gauche)
     produits = calculs.produits_de_la_pharmacie(connexion, code_pharmacie, None, 2000)
     libelles = {ligne.code_produit: f"{ligne.code_produit} · {ligne.libelle} ({ligne.nombre_diffusions} mises en avant)"
                 for ligne in produits.itertuples()}
@@ -179,7 +185,7 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
     if not tables_presentes(connexion, TABLES_MISES_EN_AVANT):
         return
     gauche, milieu, droite = st.columns([2, 3, 1])
-    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, "tg_pharmacie", gauche)
+    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "tg_pharmacie", gauche)
     emplacements = calculs.emplacements_de_la_pharmacie(connexion, code_pharmacie)
     libelles = {ligne.code_emplacement: f"{ligne.code_emplacement} · {ligne.libelle_emplacement} "
                                         f"({ligne.nombre_diffusions} mises en avant)" for ligne in emplacements.itertuples()}
@@ -272,7 +278,7 @@ def onglet_ventes_tg_globales(connexion, codes_pharmacies: tuple[str, ...], vers
     if not tables_presentes(connexion, TABLES_MISES_EN_AVANT):
         return
     gauche, droite = st.columns([2, 3])
-    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, "parc_pharmacie", gauche)
+    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "parc_pharmacie", gauche)
     libelle_periode = droite.radio("Période", options=list(PERIODES_PARC), index=2, horizontal=True, key="parc_periode")
     # La couleur d'un emplacement vient de son rang sur 12 mois : elle ne change pas avec la période choisie.
     reference = performance_parc(connexion, version, code_pharmacie, 52)
@@ -333,7 +339,7 @@ def onglet_risque_rupture(connexion, codes_pharmacies: tuple[str, ...], version:
     if not tables_presentes(connexion, TABLES_RISQUE_RUPTURE):
         return
     colonnes_choix = st.columns([2, 2, 1, 1])
-    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, "rupture_pharmacie", colonnes_choix[0])
+    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "rupture_pharmacie", colonnes_choix[0])
     horizon = colonnes_choix[1].radio("Horizon", options=list(calculs.HORIZONS_RUPTURE),
                                       format_func=lambda jours: f"{jours} jours", horizontal=True, key="rupture_horizon")
     niveau = colonnes_choix[2].selectbox("Niveau", options=["tous", *graphiques.COULEURS_RISQUE], key="rupture_niveau")
@@ -398,7 +404,7 @@ def onglet_prevision(connexion, codes_pharmacies: tuple[str, ...], version: str)
     if not tables_presentes(connexion, TABLES_PREVISION):
         return
     gauche, droite = st.columns([2, 3])
-    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, "prevision_pharmacie", gauche)
+    code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "prevision_pharmacie", gauche)
     prevision = prevision_des_ventes(connexion, version, code_pharmacie)
     if not prevision["disponible"]:
         st.info("Pas de prévision pour cette pharmacie : il faut au moins 86 semaines de données "

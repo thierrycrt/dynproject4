@@ -54,6 +54,13 @@ def test_refuse_de_remplacer_sans_option(chaine):
         charger.verifier_chemins(chaine["entrepot"], chaine["base"], remplacer=False)
 
 
+def test_refuse_une_memoire_nulle(chaine, tmp_path):
+    with pytest.raises(SystemExit):
+        charger.main(["--entrepot", str(chaine["entrepot"]), "--base", str(tmp_path / "base.duckdb"),
+                      "--memoire-max-go", "0"])
+    assert not (tmp_path / "base.duckdb").exists()
+
+
 def test_refuse_un_fichier_qui_n_est_pas_une_base(chaine, tmp_path):
     with pytest.raises(SystemExit):
         charger.verifier_chemins(chaine["entrepot"], tmp_path / "rapport.txt", remplacer=True)

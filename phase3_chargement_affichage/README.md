@@ -22,6 +22,8 @@ streamlit run phase3_chargement_affichage/tableau_de_bord.py --server.address 12
 
 Sous Windows (PowerShell), écrire la commande de chargement sur une seule ligne, sans `\`.
 
+Le chargement utilise au plus 4 Go de mémoire ; `--memoire-max-go 2` pour en utiliser moins.
+
 Pour recharger la base : arrêter le tableau de bord (Ctrl+C), relancer `charger.py` avec `--remplacer`,
 puis relancer le tableau de bord. Sous Windows, une base ouverte ne peut pas être remplacée.
 
@@ -52,6 +54,23 @@ Filtres (barre de gauche) : pharmacies, période, pharmacie test (cachée par d�
 Les onglets repris de la V2 choisissent leur pharmacie parmi celles du filtre ; leurs calculs sont dans
 `pages_html/calculs.py` (mêmes chiffres que les pages HTML et que l'API), l'affichage dans `affichage/onglets_analyses.py`.
 Chaque graphique a une info-bulle au survol et un bouton « Voir les données ».
+
+Au-delà de 30 pharmacies, le graphique « Par pharmacie » montre les 30 plus gros chiffres d'affaires ;
+la liste complète est dans « Voir les données ».
+
+### Sur un gros jeu de données
+
+Mesures sur la même machine (4 cœurs, 15 Go de mémoire), avec un jeu fabriqué de 2 020 pharmacies
+(copies d'un jeu de 101 pharmacies, 443 millions de lignes de ventes) :
+
+| Mesure | Avant | Maintenant |
+|---|---|---|
+| Chargement de la base (22 Go) | 233 s, 11,7 Go de mémoire | 229 s, 2,5 Go (`--memoire-max-go 2`) |
+| Ouverture du tableau de bord | 27 s | 2 s |
+| Chaque clic dans le tableau de bord | 25 s | moins de 1 s |
+
+Les réponses de l'API prennent moins de 0,5 s sur ce jeu.
+Pendant un rechargement, l'ancienne et la nouvelle base sont toutes les deux sur le disque : prévoir deux fois sa taille.
 
 ## Pages HTML reprises de la V2
 
@@ -101,7 +120,7 @@ Différences avec la V2 : pas de colonne « promo » (la V3 n'a pas de données 
 * Pas de HTML libre dans les pages (`unsafe_allow_html` interdit, vérifié par test).
 * Le tableau de bord n'écoute que l'ordinateur local (`--server.address 127.0.0.1` ; en Docker, port ouvert sur 127.0.0.1).
 * Le chargement construit la nouvelle base à côté, la vérifie (nombre de lignes de chaque table), puis la met à sa place :
-  en cas d'erreur, l'ancienne base reste intacte.
+  en cas d'erreur, l'ancienne base reste intacte et la base incomplète est effacée.
 * La base n'est remplacée qu'avec `--remplacer`, et seulement si c'est un fichier `.duckdb`.
 * Pages HTML : base en lecture seule, sans accès aux fichiers depuis le SQL ; codes vérifiés (lettres, chiffres, `_`, `-`) ;
   données rangées en JSON (jamais exécutées) ; textes écrits avec `textContent` ; aucun chargement extérieur
