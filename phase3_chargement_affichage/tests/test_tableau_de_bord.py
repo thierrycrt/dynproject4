@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import shutil
+import threading
 
 import duckdb
 import pytest
@@ -109,3 +110,24 @@ def test_deux_mille_pharmacies(base_deux_mille_pharmacies, monkeypatch):
 
 def test_peu_de_pharmacies_toutes_dans_le_graphique(application):
     assert not any("premières pharmacies sur" in texte.value for texte in application.caption)
+
+
+def test_plusieurs_affichages_en_meme_temps(application, chaine):
+    """Quatre écrans ouverts en même temps : aucune erreur, et les mêmes chiffres partout."""
+    attendu = [(indicateur.label, indicateur.value) for indicateur in application.metric]
+    erreurs, ecarts = [], []
+
+    def ouvrir_un_ecran():
+        ecran = AppTest.from_file(FICHIER_TABLEAU, default_timeout=120)
+        for _ in range(3):
+            ecran.run()
+            erreurs.extend(erreur.value for erreur in ecran.exception)
+            if [(indicateur.label, indicateur.value) for indicateur in ecran.metric] != attendu:
+                ecarts.append("chiffres différents")
+
+    ecrans = [threading.Thread(target=ouvrir_un_ecran) for _ in range(4)]
+    for ecran in ecrans:
+        ecran.start()
+    for ecran in ecrans:
+        ecran.join()
+    assert erreurs == [] and ecarts == []

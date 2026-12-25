@@ -30,7 +30,8 @@ et elle fonctionne pareil sous Linux et sous Windows. Elle est très rapide pour
 
 ## 2. Le tableau de bord
 
-* **Une connexion en lecture seule**, ouverte une fois pour toutes.
+* **Une base en lecture seule**, ouverte une fois pour toutes. Chaque affichage a son propre curseur :
+  plusieurs onglets du navigateur peuvent être ouverts en même temps.
 * **Les filtres** (pharmacies, période) sont transmis aux requêtes en paramètres `?`.
   Une valeur bizarre, même écrite comme du SQL, reste une simple valeur.
 * **Les noms des pharmacies** sont lus en une seule requête et gardés en mémoire jusqu'au prochain chargement.

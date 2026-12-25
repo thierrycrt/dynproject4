@@ -43,7 +43,10 @@ def nombre(valeur) -> str:
 
 @st.cache_resource
 def ouvrir_base(chemin: str) -> duckdb.DuckDBPyConnection:
-    """Une seule connexion, en lecture seule : le tableau de bord ne peut rien modifier."""
+    """La base, ouverte une seule fois, en lecture seule : le tableau de bord ne peut rien modifier.
+
+    Cette connexion est commune à tous les affichages. Elle ne sert qu'à créer des curseurs (voir main).
+    """
     return duckdb.connect(chemin, read_only=True)
 
 
@@ -192,13 +195,8 @@ def onglet_qualite(connexion) -> None:
     st.dataframe(par_table, hide_index=True, width="stretch")
 
 
-def main() -> None:
-    st.set_page_config(page_title="dynproject3 — parapharmacie", layout="wide")
-    st.title("Parapharmacie — tableau de bord")
-    if not CHEMIN_BASE.is_file():
-        st.error(f"Base introuvable : {CHEMIN_BASE}. Lance d'abord phase3_chargement_affichage/charger.py.")
-        st.stop()
-    connexion = ouvrir_base(str(CHEMIN_BASE))
+def afficher_onglets(connexion) -> None:
+    """Les filtres, puis tous les onglets."""
     filtres = barre_laterale(connexion)
     # Date du chargement : sert à vider le cache des analyses quand la base est rechargée.
     version = str(requetes.informations_chargement(connexion).date_chargement.iloc[0])
@@ -225,6 +223,18 @@ def main() -> None:
         onglets_analyses.onglet_prevision(connexion, filtres.pharmacies, version)
     with onglets[9]:
         onglet_qualite(connexion)
+
+
+def main() -> None:
+    st.set_page_config(page_title="dynproject3 — parapharmacie", layout="wide")
+    st.title("Parapharmacie — tableau de bord")
+    if not CHEMIN_BASE.is_file():
+        st.error(f"Base introuvable : {CHEMIN_BASE}. Lance d'abord phase3_chargement_affichage/charger.py.")
+        st.stop()
+    # Un curseur par affichage : deux affichages en même temps (deux onglets du navigateur, un clic pendant
+    # un calcul) ne doivent jamais partager une connexion, sinon leurs résultats peuvent se mélanger.
+    with ouvrir_base(str(CHEMIN_BASE)).cursor() as connexion:
+        afficher_onglets(connexion)
 
 
 main()
