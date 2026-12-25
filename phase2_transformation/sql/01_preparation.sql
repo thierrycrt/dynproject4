@@ -1,7 +1,8 @@
 -- =============================================================================
 -- 01 — Préparation : on donne à chaque colonne son vrai type.
--- Les tables brut_* contiennent le texte des fichiers propres de la phase 1.
+-- Les vues brut_* lisent directement les fichiers propres de la phase 1 (du texte).
 -- Les tables preparation_* contiennent les mêmes données, typées.
+-- Les tickets et leurs lignes sont très nombreux : ce sont des vues, pour ne pas les copier deux fois.
 -- =============================================================================
 
 -- Texte « 12,5 » -> nombre 12.5
@@ -111,7 +112,7 @@ SELECT code_commande,
        NULLIF(motif_ecart, '')                   AS motif_ecart
 FROM brut_lignes_reception;
 
-CREATE OR REPLACE TABLE preparation_tickets AS
+CREATE OR REPLACE VIEW preparation_tickets AS
 SELECT code_ticket,
        code_pharmacie,
        CAST(date_vente AS DATE)           AS date_vente,
@@ -123,7 +124,7 @@ SELECT code_ticket,
        mode_paiement
 FROM brut_tickets;
 
-CREATE OR REPLACE TABLE preparation_lignes_tickets AS
+CREATE OR REPLACE VIEW preparation_lignes_tickets AS
 SELECT code_ticket,
        CAST(numero_ligne AS INTEGER) AS numero_ligne,
        code_produit,

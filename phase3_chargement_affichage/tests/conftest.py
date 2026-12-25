@@ -27,6 +27,18 @@ def sans_message(message: str) -> None:
     """Remplace print pendant les tests."""
 
 
+@pytest.fixture(autouse=True)
+def programme_principal_remis_en_place():
+    """Remet le programme principal de Python après chaque test.
+
+    Pour tester le tableau de bord, Streamlit prend la place du programme principal et ne la rend pas.
+    Sans cette remise en place, les processus lancés ensuite par la phase 2 ouvriraient le tableau de bord.
+    """
+    programme_principal = sys.modules["__main__"]
+    yield
+    sys.modules["__main__"] = programme_principal
+
+
 @pytest.fixture(scope="session")
 def chaine(tmp_path_factory) -> dict[str, Path]:
     racine = tmp_path_factory.mktemp("chaine")

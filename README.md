@@ -57,7 +57,8 @@ Les mêmes phases, une par une :
 # Phase 1 : extraction et contrôle (data/brut -> data/controle) ; --memoire-max-go 8 pour limiter la mémoire
 python phase1_extraction_controle/extraire_et_controler.py --source data/brut --sortie data/controle --remplacer
 
-# Phase 2 : transformation (data/controle -> data/entrepot), environ 10 min sur le jeu complet
+# Phase 2 : transformation (data/controle -> data/entrepot), environ 10 s par pharmacie sur 4 cœurs ;
+# --memoire-max-go 8 pour limiter la mémoire, --processus 2 pour utiliser moins de cœurs
 python phase2_transformation/transformer.py --controle data/controle --sortie data/entrepot --remplacer
 
 # Phase 3 : chargement de la base (data/entrepot -> data/dynproject3.duckdb), quelques secondes

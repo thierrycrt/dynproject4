@@ -9,10 +9,11 @@ Lit les tables propres de la phase 1 et produit :
 Exemples :
     python phase2_transformation/transformer.py --controle data/controle --sortie data/entrepot
     python phase2_transformation/transformer.py --controle data/controle --sortie data/entrepot --remplacer
+    python phase2_transformation/transformer.py --controle data/controle --sortie data/entrepot --memoire-max-go 4 --processus 2
 
 Sécurité :
   * les fichiers de la phase 1 sont lus, jamais modifiés ;
-  * pendant les requêtes SQL, DuckDB ne peut ni lire ni écrire de fichier ;
+  * pendant les requêtes SQL, DuckDB n'a accès qu'au dossier propre/ de la phase 1 ;
   * écriture uniquement dans --sortie ; un dossier rempli n'est vidé qu'avec --remplacer
     et s'il contient le fichier témoin de ce script.
 """
@@ -63,10 +64,19 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur.add_argument("--controle", type=Path, required=True, help="dossier de sortie de la phase 1")
     lecteur.add_argument("--sortie", type=Path, required=True, help="dossier des tables produites")
     lecteur.add_argument("--remplacer", action="store_true", help="refaire la transformation dans un dossier existant")
+    lecteur.add_argument("--memoire-max-go", type=int, default=None,
+                         help="mémoire maximale de DuckDB, en Go (défaut : la moitié de l'ordinateur)")
+    lecteur.add_argument("--processus", type=int, default=None,
+                         help="pharmacies analysées en même temps (défaut : une par cœur)")
     options = lecteur.parse_args(arguments)
+    if options.memoire_max_go is not None and options.memoire_max_go < 1:
+        raise SystemExit("Refus : --memoire-max-go doit être au moins 1.")
+    if options.processus is not None and options.processus < 1:
+        raise SystemExit("Refus : --processus doit être au moins 1.")
     verifier_dossiers(options.controle, options.sortie, options.remplacer)
     print(f"Transformation de {options.controle.resolve()}")
-    manifeste = executer_phase2(options.controle, options.sortie)
+    manifeste = executer_phase2(options.controle, options.sortie, memoire_max_go=options.memoire_max_go,
+                                 nombre_processus=options.processus)
     print(f"Terminé en {manifeste['duree_secondes']} s : {len(manifeste['tables'])} tables dans {options.sortie.resolve()}")
     return 0
 

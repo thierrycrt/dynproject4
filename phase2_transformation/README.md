@@ -15,11 +15,17 @@ Depuis la racine du dépôt, après les phases 0 et 1 :
 
 ```bash
 pip install -r phase2_transformation/requirements.txt
-python -m pytest phase2_transformation                          # tests (environ 15 s)
+python -m pytest phase2_transformation                          # tests (environ 2 min)
 
 python phase2_transformation/transformer.py --controle data/controle --sortie data/entrepot
 python phase2_transformation/evaluer_effet_mises_en_avant.py --source data/brut --entrepot data/entrepot
 ```
+
+Options utiles sur un gros jeu :
+
+* `--memoire-max-go N` : mémoire maximum de DuckDB (par défaut la moitié de la mémoire de l'ordinateur) ;
+* `--processus N` : nombre de pharmacies analysées en même temps (par défaut une par cœur).
+  Chaque processus prend environ 0,6 Go : à baisser si l'ordinateur a peu de mémoire.
 
 Avec Docker : `docker compose run --rm phase2` (lit `data/controle`, écrit `data/entrepot`).
 
@@ -55,7 +61,7 @@ Avec Docker : `docker compose run --rm phase2` (lit `data/controle`, écrit `dat
 | `analyse_service_fournisseurs` | fournisseur : taux de service, ruptures, délai |
 | `analyse_stock_mensuel` | pharmacie × mois : valeur du stock, couverture en jours, démarque |
 
-Tables des analyses reprises de la V2 (fichier `07_semaines.sql`, puis Python) :
+Tables des analyses reprises de la V2 (fichiers `07_semaines*.sql`, puis Python) :
 
 | Table | Une ligne par… |
 |---|---|
@@ -71,7 +77,16 @@ Tables des analyses reprises de la V2 (fichier `07_semaines.sql`, puis Python) :
 
 ## Résultat sur le jeu complet
 
-32 tables en environ 10 minutes sur 2 cœurs : 10 secondes pour le SQL, 4 min 30 pour la prévision, 5 min pour le risque de rupture.
+32 tables. Mesures sur la même machine (4 cœurs, 15 Go de mémoire), avant et après le passage par lots et par processus :
+
+| Jeu | Avant | Maintenant |
+|---|---|---|
+| 21 pharmacies, 24 mois, 2 000 produits | 516 s, 3,6 Go de mémoire | 186 s, 2,8 Go |
+| 101 pharmacies, 24 mois, 5 000 produits | non mesuré | 1 016 s, 3,8 Go |
+
+Le SQL prend environ une minute pour 101 pharmacies. Le reste est la prévision (60 % du calcul) et le risque de rupture.
+La durée augmente comme le nombre de pharmacies ; la mémoire, elle, reste limitée.
+
 Effet estimé des têtes de gondole : ×1,80.
 L'effet réellement apporté (vérité terrain) est de ×1,81 : écart de 0,5 %.
 
@@ -80,8 +95,8 @@ Prévision (moyenne des 20 pharmacies, 26 semaines de test) : erreur (WAPE) du m
 ## Sécurité
 
 * Les fichiers de la phase 1 sont lus, jamais modifiés.
-* Pendant les requêtes SQL, DuckDB **ne peut ni lire ni écrire de fichier** (réglage verrouillé) :
-  un test vérifie qu'une requête piégée est bloquée.
+* Pendant les requêtes SQL, DuckDB **n'a accès qu'au dossier `propre/`** de la phase 1 (réglages verrouillés) :
+  des tests vérifient qu'une requête piégée est bloquée. Pendant les analyses en Python, il n'a accès à aucun fichier.
 * Les fichiers SQL ne contiennent aucune instruction d'accès aux fichiers (`COPY`, `ATTACH`, `read_csv`…) : vérifié par test.
 * La phase 2 ne lit jamais `_verite_terrain/` : seul le script d'évaluation l'utilise.
 * Écriture uniquement dans `--sortie` ; un dossier rempli n'est vidé qu'avec `--remplacer` et s'il contient `RESULTAT_PHASE2.txt`.
@@ -92,10 +107,16 @@ Prévision (moyenne des 20 pharmacies, 26 semaines de test) : erreur (WAPE) du m
 |---|---|
 | `transformer.py` | point d'entrée, vérification des dossiers |
 | `evaluer_effet_mises_en_avant.py` | comparaison avec la vérité terrain |
-| `transformation/execution.py` | chargement, exécution des SQL, export |
+| `transformation/execution.py` | exécution des SQL (certains lot par lot), export |
+| `transformation/base_de_travail.py` | base DuckDB : mémoire, dossiers autorisés, réglages verrouillés |
+| `transformation/calcul_par_pharmacie.py` | analyses en Python, une pharmacie à la fois, sur plusieurs cœurs |
+| `transformation/reference_mises_en_avant.py`, `prevision.py`, `risque_rupture.py` | calculs d'une pharmacie |
 | `sql/01_preparation.sql` | typage des colonnes |
 | `sql/02_dimensions.sql` | dimensions |
-| `sql/03_faits.sql` | faits |
+| `sql/03_faits.sql` | faits : tickets, achats, stock |
+| `sql/03_ventes_par_lot.sql` | ventes par ligne et par jour, un lot de 50 pharmacies à la fois |
 | `sql/04_analyses_ventes.sql` | ventes mensuelles, tickets, ABC, saisonnalité |
 | `sql/05_analyse_mises_en_avant.sql` | effet des têtes de gondole et des vitrines |
 | `sql/06_analyses_achats_stock.sql` | unités gratuites, fournisseurs, stock |
+| `sql/07_semaines.sql` | semaines, diffusions et commandes par semaine |
+| `sql/07_semaines_par_lot.sql` | ventes et stock par semaine, un lot de 50 pharmacies à la fois |

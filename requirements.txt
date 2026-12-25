@@ -6,6 +6,7 @@ numpy>=1.26
 pandas>=2.1
 duckdb>=1.4          # 1.4 : accès limité aux dossiers autorisés (phase 1)
 scikit-learn>=1.4    # prévision des ventes (phase 2)
+threadpoolctl>=3.1   # un cœur par processus en phase 2 (déjà installé avec scikit-learn)
 
 # Tableau de bord (phase 3)
 streamlit>=1.40

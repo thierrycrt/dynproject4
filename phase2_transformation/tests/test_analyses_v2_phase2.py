@@ -10,7 +10,7 @@ from transformation import prevision, reference_mises_en_avant, risque_rupture
 SEMAINE = pd.Timedelta(weeks=1)
 
 
-# ---------------- ventes et stock par semaine (07_semaines.sql) ----------------
+# ---------------- ventes et stock par semaine (07_semaines.sql et 07_semaines_par_lot.sql) ----------------
 def test_une_ligne_par_produit_et_par_semaine(requete):
     (lignes, produits, semaines), = requete(
         "SELECT COUNT(*), COUNT(DISTINCT code_pharmacie || code_produit), COUNT(DISTINCT semaine) "
@@ -145,14 +145,12 @@ def test_previsions_produites(requete):
 
 
 # ---------------- risque de rupture ----------------
-DATE = pd.Timestamp("2026-01-05")
-SANS_COMMANDE = pd.DataFrame(columns=["quantite_commandee", "date_reception_prevue"])
 FIABLE = {"taux_perte": 0.0, "retards": np.array([0])}
 
 
-def simuler(stock_depart, demande_jour=10.0, ecart_type=5.0, commandes=SANS_COMMANDE, **options):
+def simuler(stock_depart, demande_jour=10.0, ecart_type=5.0, commandes=(), **options):
     demande_par_jour = np.full(risque_rupture.JOURS_SIMULES, demande_jour)
-    return risque_rupture.simuler_produit(stock_depart, demande_par_jour, ecart_type, commandes, FIABLE, DATE, 2000,
+    return risque_rupture.simuler_produit(stock_depart, demande_par_jour, ecart_type, commandes, FIABLE, 2000,
                                           np.random.default_rng(0), **options)
 
 
@@ -173,7 +171,7 @@ def test_stock_minuscule_rupture_quasi_certaine():
 
 
 def test_une_livraison_attendue_reduit_le_risque():
-    commande = pd.DataFrame({"quantite_commandee": [500], "date_reception_prevue": [DATE + pd.Timedelta(days=10)]})
+    commande = [(500, 10)]                      # 500 unités, attendues dans 10 jours
     sans, _ = simuler(150)
     avec, _ = simuler(150, commandes=commande)
     assert avec[30] < sans[30]

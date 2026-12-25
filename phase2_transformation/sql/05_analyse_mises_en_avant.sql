@@ -67,35 +67,86 @@ ventes_pharmacie AS (
 ),
 -- Témoins : pharmacies réelles qui vendent le produit et ne le mettent pas en avant
 -- entre le début de la période « avant » et la fin de la diffusion (creux compris).
-pharmacies_temoins AS (
-    SELECT diffusions.code_diffusion, assortiment.code_pharmacie
-    FROM diffusions_comparables AS diffusions
-    JOIN preparation_assortiment AS assortiment
-      ON assortiment.code_produit   =  diffusions.code_produit
-     AND assortiment.code_pharmacie <> diffusions.code_pharmacie
-    JOIN dim_pharmacie AS pharmacies
-      ON pharmacies.code_pharmacie = assortiment.code_pharmacie
-     AND NOT pharmacies.est_pharmacie_test
-    WHERE NOT EXISTS (
-        SELECT 1 FROM fait_diffusions AS autre
-        WHERE autre.code_pharmacie = assortiment.code_pharmacie
-          AND autre.code_produit   = diffusions.code_produit
-          AND autre.date_debut <= diffusions.date_fin
-          AND autre.date_fin + INTERVAL 7 DAY >= diffusions.debut_avant
-    )
+-- Il serait trop long de lire les ventes de chaque témoin pour chaque diffusion. On calcule donc :
+--   ventes des témoins = ventes de toutes les pharmacies réelles - ventes des pharmacies écartées.
+-- La pharmacie de la diffusion met le produit en avant : elle fait toujours partie des écartées.
+-- Deux diffusions du même produit aux mêmes dates ont les mêmes témoins : un seul calcul par période.
+periodes AS (
+    SELECT DISTINCT code_produit, date_debut, date_fin, debut_avant
+    FROM diffusions_comparables
+),
+assortiment_reel AS (
+    SELECT assortiment.code_produit, assortiment.code_pharmacie
+    FROM preparation_assortiment AS assortiment
+    JOIN dim_pharmacie AS pharmacies ON pharmacies.code_pharmacie = assortiment.code_pharmacie
+    WHERE NOT pharmacies.est_pharmacie_test
+),
+nombre_de_vendeurs AS (
+    SELECT code_produit, COUNT(*) AS nombre_pharmacies
+    FROM assortiment_reel
+    GROUP BY code_produit
+),
+ventes_reelles AS (
+    -- Seulement les produits mis en avant au moins une fois.
+    SELECT ventes.code_produit, ventes.code_pharmacie, ventes.date_vente, ventes.quantite_vendue
+    FROM fait_ventes_jour AS ventes
+    JOIN assortiment_reel USING (code_produit, code_pharmacie)
+    WHERE ventes.code_produit IN (SELECT code_produit FROM periodes)
+),
+ventes_reelles_par_jour AS (
+    SELECT code_produit, date_vente, SUM(quantite_vendue) AS quantite_vendue
+    FROM ventes_reelles
+    GROUP BY code_produit, date_vente
+),
+ventes_toutes_pharmacies AS (
+    SELECT periodes.code_produit, periodes.date_debut, periodes.date_fin,
+           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente >= periodes.date_debut), 0) AS ventes_pendant,
+           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente <  periodes.date_debut), 0) AS ventes_avant
+    FROM periodes
+    LEFT JOIN ventes_reelles_par_jour AS ventes
+      ON ventes.code_produit = periodes.code_produit
+     AND ventes.date_vente BETWEEN periodes.debut_avant AND periodes.date_fin
+    GROUP BY periodes.code_produit, periodes.date_debut, periodes.date_fin
+),
+pharmacies_ecartees AS (
+    SELECT DISTINCT periodes.code_produit, periodes.date_debut, periodes.date_fin, periodes.debut_avant,
+           autre.code_pharmacie
+    FROM periodes
+    JOIN fait_diffusions AS autre
+      ON autre.code_produit = periodes.code_produit
+     AND autre.date_debut <= periodes.date_fin
+     AND autre.date_fin + INTERVAL 7 DAY >= periodes.debut_avant
+    JOIN assortiment_reel
+      ON assortiment_reel.code_produit   = autre.code_produit
+     AND assortiment_reel.code_pharmacie = autre.code_pharmacie
+),
+nombre_d_ecartees AS (
+    SELECT code_produit, date_debut, date_fin, COUNT(*) AS nombre_pharmacies
+    FROM pharmacies_ecartees
+    GROUP BY code_produit, date_debut, date_fin
+),
+ventes_ecartees AS (
+    SELECT ecartees.code_produit, ecartees.date_debut, ecartees.date_fin,
+           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente >= ecartees.date_debut), 0) AS ventes_pendant,
+           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente <  ecartees.date_debut), 0) AS ventes_avant
+    FROM pharmacies_ecartees AS ecartees
+    JOIN ventes_reelles AS ventes
+      ON ventes.code_produit   = ecartees.code_produit
+     AND ventes.code_pharmacie = ecartees.code_pharmacie
+     AND ventes.date_vente BETWEEN ecartees.debut_avant AND ecartees.date_fin
+    GROUP BY ecartees.code_produit, ecartees.date_debut, ecartees.date_fin
 ),
 ventes_temoins AS (
-    SELECT temoins.code_diffusion,
-           COUNT(DISTINCT temoins.code_pharmacie) AS nombre_pharmacies_temoins,
-           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente >= diffusions.date_debut), 0) AS temoins_pendant,
-           COALESCE(SUM(ventes.quantite_vendue) FILTER (WHERE ventes.date_vente <  diffusions.date_debut), 0) AS temoins_avant
-    FROM pharmacies_temoins AS temoins
-    JOIN diffusions_comparables AS diffusions USING (code_diffusion)
-    LEFT JOIN fait_ventes_jour AS ventes
-      ON ventes.code_pharmacie = temoins.code_pharmacie
-     AND ventes.code_produit   = diffusions.code_produit
-     AND ventes.date_vente BETWEEN diffusions.debut_avant AND diffusions.date_fin
-    GROUP BY temoins.code_diffusion
+    SELECT code_produit, date_debut, date_fin,
+           vendeurs.nombre_pharmacies - COALESCE(nombre_ecartees.nombre_pharmacies, 0) AS nombre_pharmacies_temoins,
+           toutes.ventes_pendant - COALESCE(ecartees.ventes_pendant, 0)                AS temoins_pendant,
+           toutes.ventes_avant   - COALESCE(ecartees.ventes_avant, 0)                  AS temoins_avant
+    FROM ventes_toutes_pharmacies AS toutes
+    JOIN nombre_de_vendeurs AS vendeurs USING (code_produit)
+    LEFT JOIN nombre_d_ecartees AS nombre_ecartees USING (code_produit, date_debut, date_fin)
+    LEFT JOIN ventes_ecartees   AS ecartees        USING (code_produit, date_debut, date_fin)
+    -- Sans aucun témoin, la diffusion garde des colonnes « témoins » vides.
+    WHERE vendeurs.nombre_pharmacies > COALESCE(nombre_ecartees.nombre_pharmacies, 0)
 ),
 calcul AS (
     SELECT diffusions.code_diffusion, diffusions.code_pharmacie, diffusions.code_produit, diffusions.type_emplacement,
@@ -114,7 +165,7 @@ calcul AS (
     FROM diffusions_comparables AS diffusions
     JOIN jours_ouverts    USING (code_diffusion)
     JOIN ventes_pharmacie USING (code_diffusion)
-    LEFT JOIN ventes_temoins USING (code_diffusion)
+    LEFT JOIN ventes_temoins USING (code_produit, date_debut, date_fin)
     JOIN dim_pharmacie AS pharmacies ON pharmacies.code_pharmacie = diffusions.code_pharmacie
     WHERE jours_ouverts.jours_avant > 0 AND jours_ouverts.jours_pendant > 0
 )

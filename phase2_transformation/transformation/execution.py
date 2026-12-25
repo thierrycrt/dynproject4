@@ -1,19 +1,23 @@
 """Exécution de la phase 2 : chargement des fichiers propres, requêtes SQL, export des tables.
 
-Sécurité : pendant les requêtes SQL, DuckDB n'a plus le droit de lire ou d'écrire des fichiers
-(enable_external_access = false, réglage verrouillé). Les requêtes ne travaillent que sur les tables chargées.
+Mémoire : DuckDB est limité à la moitié de la mémoire de l'ordinateur (réglable). Les grosses tables sont
+remplies par lots de pharmacies, et les analyses en Python lisent une pharmacie à la fois.
+
+Sécurité : pendant les requêtes SQL, DuckDB n'a accès qu'au dossier propre/ de la phase 1
+(allowed_directories, enable_external_access = false, réglages verrouillés).
 """
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 from pathlib import Path
 
-import duckdb
 import pandas as pd
 
-from . import prevision, reference_mises_en_avant, risque_rupture
+from .base_de_travail import chemin_sql, ouvrir_base, verrouiller
+from .calcul_par_pharmacie import calculer_toutes_les_pharmacies
 
 DOSSIER_SQL = Path(__file__).resolve().parent.parent / "sql"
 # Tables de la phase 1 utilisées par la phase 2 (dossier propre/).
@@ -23,14 +27,15 @@ TABLES_SOURCE = ["fournisseurs", "produits", "pharmacies", "emplacements", "asso
 # Seules les tables dont le nom commence ainsi sont exportées.
 PREFIXES_EXPORTES = ("dim_", "fait_", "analyse_")
 FORMAT_NOM_TABLE = re.compile(r"^[a-z_]{1,60}$")
+# Fichiers de travail, effacés à la fin.
 FICHIER_DE_TRAVAIL = "transformation_en_cours.duckdb"
-# Analyses reprises de la V2, écrites en Python (statistiques, scikit-learn, simulation).
-# Elles lisent les tables faites par le SQL et écrivent leurs tables dans la base de travail.
-ETAPES_PYTHON = [
-    ("référence sans mise en avant", reference_mises_en_avant.executer),
-    ("prévision des ventes", prevision.executer),
-    ("risque de rupture", risque_rupture.executer),
-]
+FICHIER_DES_RESULTATS = "analyses_en_cours.duckdb"
+DOSSIER_SURPLUS_MEMOIRE = "surplus_memoire"
+# Les fichiers SQL dont le nom finit ainsi sont lancés une fois par lot de pharmacies.
+FIN_DU_NOM_PAR_LOT = "_par_lot.sql"
+PHARMACIES_PAR_LOT = 50
+# Les fichiers CSV sont écrits par morceaux de quelques milliers de lignes.
+BLOCS_PAR_MORCEAU_CSV = 50
 
 
 def fichiers_sql() -> list[Path]:
@@ -38,46 +43,73 @@ def fichiers_sql() -> list[Path]:
     return sorted(DOSSIER_SQL.glob("[0-9][0-9]_*.sql"))
 
 
-def charger_et_transformer(dossier_propre: Path, base_de_travail: Path, afficher=print) -> None:
-    """Charge les fichiers Parquet propres, verrouille l'accès aux fichiers, puis lance les requêtes SQL."""
-    connexion = duckdb.connect(str(base_de_travail))
+def lots_de_pharmacies(connexion) -> list[list[str]]:
+    """Les codes des pharmacies, dans l'ordre, par lots de PHARMACIES_PAR_LOT."""
+    codes = [code for (code,) in connexion.execute(
+        "SELECT code_pharmacie FROM preparation_pharmacies ORDER BY code_pharmacie").fetchall()]
+    return [codes[debut:debut + PHARMACIES_PAR_LOT] for debut in range(0, len(codes), PHARMACIES_PAR_LOT)]
+
+
+def lancer_par_lot(connexion, requetes: str) -> None:
+    """Lance les requêtes une fois par lot. La table lot_de_pharmacies contient le lot en cours."""
+    for lot in lots_de_pharmacies(connexion):
+        connexion.execute("CREATE OR REPLACE TABLE lot_de_pharmacies AS SELECT unnest($codes) AS code_pharmacie",
+                          {"codes": lot})
+        connexion.execute(requetes)
+    connexion.execute("DROP TABLE IF EXISTS lot_de_pharmacies")
+
+
+def charger_et_transformer(dossier_propre: Path, base_de_travail: Path, afficher=print,
+                           memoire_max_go: int | None = None) -> None:
+    """Relie les fichiers Parquet propres, verrouille l'accès aux autres fichiers, puis lance les requêtes SQL."""
+    connexion = ouvrir_base(base_de_travail, base_de_travail.parent / DOSSIER_SURPLUS_MEMOIRE, memoire_max_go)
     try:
         for nom_table in TABLES_SOURCE:
             dossier_table = dossier_propre / nom_table
             if not any(dossier_table.glob("*.parquet")):
                 raise FileNotFoundError(f"table propre absente : {dossier_table}")
+            # Une vue, pas une copie : DuckDB lit les fichiers au moment des requêtes.
             # Un fichier Parquet par mois. Les valeurs sont en texte :
             # le typage est fait, de façon visible, dans 01_preparation.sql.
-            connexion.read_parquet(str(dossier_table / "*.parquet")).create(f"brut_{nom_table}")
-        connexion.execute("SET enable_external_access = false")
-        connexion.execute("SET lock_configuration = true")
+            connexion.execute(f"CREATE VIEW brut_{nom_table} AS "
+                              f"SELECT * FROM read_parquet({chemin_sql(dossier_table / '*.parquet')})")
+        verrouiller(connexion, dossier_propre)
         for fichier in fichiers_sql():
             debut = time.time()
-            connexion.execute(fichier.read_text(encoding="utf-8"))
+            requetes = fichier.read_text(encoding="utf-8")
+            if fichier.name.endswith(FIN_DU_NOM_PAR_LOT):
+                lancer_par_lot(connexion, requetes)
+            else:
+                connexion.execute(requetes)
             afficher(f"  {fichier.name:<34} {time.time() - debut:5.1f} s")
     finally:
         connexion.close()
 
 
-def executer_etapes_python(base_de_travail: Path, afficher=print) -> None:
-    """Les analyses en Python : elles ne travaillent que dans la base de travail (aucun fichier lu ni écrit)."""
-    connexion = duckdb.connect(str(base_de_travail))
-    try:
-        connexion.execute("SET enable_external_access = false")
-        for nom_etape, fonction in ETAPES_PYTHON:
-            debut = time.time()
-            fonction(connexion, afficher)
-            afficher(f"  {nom_etape:<34} {time.time() - debut:5.1f} s")
-    finally:
-        connexion.close()
+def ecrire_csv(connexion, nom_table: str, fichier: Path) -> None:
+    """Écrit une table en CSV lisible dans Excel, morceau par morceau."""
+    table = connexion.table(nom_table)
+    # Un entier s'écrit toujours « 5 », jamais « 5,0 », même si un morceau contient des cases vides.
+    colonnes_entieres = {nom_colonne: "Int64" for nom_colonne, type_colonne in zip(table.columns, table.types)
+                         if str(type_colonne) in ("INTEGER", "BIGINT")}
+    lecture = connexion.execute(f"SELECT * FROM {nom_table}")
+    premier_morceau = True
+    with open(fichier, "w", encoding="utf-8", newline="") as ecriture:
+        while True:
+            morceau = lecture.fetch_df_chunk(BLOCS_PAR_MORCEAU_CSV)
+            if morceau.empty and not premier_morceau:
+                break
+            morceau = morceau.astype(colonnes_entieres)
+            morceau.to_csv(ecriture, sep=";", decimal=",", index=False, header=premier_morceau)
+            premier_morceau = False
 
 
-def exporter_tables(base_de_travail: Path, dossier_sortie: Path) -> pd.DataFrame:
+def exporter_tables(base: Path, dossier_sortie: Path, memoire_max_go: int | None = None) -> list[dict]:
     """Exporte chaque table dim_, fait_ et analyse_ en Parquet ; les analyses aussi en CSV (lisibles dans Excel).
 
     Renvoie le dictionnaire des données : une ligne par colonne exportée.
     """
-    connexion = duckdb.connect(str(base_de_travail), read_only=True)
+    connexion = ouvrir_base(base, dossier_sortie / DOSSIER_SURPLUS_MEMOIRE, memoire_max_go, lecture_seule=True)
     lignes_dictionnaire = []
     try:
         noms_tables = [nom for (nom,) in connexion.sql(
@@ -91,29 +123,47 @@ def exporter_tables(base_de_travail: Path, dossier_sortie: Path) -> pd.DataFrame
             table = connexion.table(nom_table)
             table.write_parquet(str(sous_dossier / f"{nom_table}.parquet"))
             if nom_table.startswith("analyse_"):
-                table.df().to_csv(sous_dossier / f"{nom_table}.csv", sep=";", decimal=",", index=False, encoding="utf-8")
+                ecrire_csv(connexion, nom_table, sous_dossier / f"{nom_table}.csv")
             nombre_lignes = connexion.sql(f"SELECT COUNT(*) FROM {nom_table}").fetchall()[0][0]
             for nom_colonne, type_colonne in zip(table.columns, table.types):
                 lignes_dictionnaire.append({"table": nom_table, "colonne": nom_colonne, "type": str(type_colonne),
                                             "nombre_lignes_table": nombre_lignes})
     finally:
         connexion.close()
-    return pd.DataFrame(lignes_dictionnaire)
+    return lignes_dictionnaire
 
 
-def executer_phase2(dossier_controle: Path, dossier_sortie: Path, afficher=print) -> dict:
+def effacer_fichiers_de_travail(dossier_sortie: Path) -> None:
+    """Efface les bases de travail et le surplus de mémoire, y compris ceux d'un lancement interrompu."""
+    for nom in (FICHIER_DE_TRAVAIL, FICHIER_DES_RESULTATS):
+        (dossier_sortie / nom).unlink(missing_ok=True)
+        (dossier_sortie / f"{nom}.wal").unlink(missing_ok=True)
+    surplus = dossier_sortie / DOSSIER_SURPLUS_MEMOIRE
+    if surplus.is_dir() and not surplus.is_symlink():
+        shutil.rmtree(surplus)
+
+
+def executer_phase2(dossier_controle: Path, dossier_sortie: Path, afficher=print,
+                    memoire_max_go: int | None = None, nombre_processus: int | None = None) -> dict:
     heure_depart = time.time()
     dossier_controle, dossier_sortie = Path(dossier_controle).resolve(), Path(dossier_sortie).resolve()
     dossier_sortie.mkdir(parents=True, exist_ok=True)
     base_de_travail = dossier_sortie / FICHIER_DE_TRAVAIL
-    base_de_travail.unlink(missing_ok=True)
+    base_des_resultats = dossier_sortie / FICHIER_DES_RESULTATS
+    effacer_fichiers_de_travail(dossier_sortie)
     try:
-        charger_et_transformer(dossier_controle / "propre", base_de_travail, afficher)
-        executer_etapes_python(base_de_travail, afficher)
-        dictionnaire = exporter_tables(base_de_travail, dossier_sortie)
+        charger_et_transformer(dossier_controle / "propre", base_de_travail, afficher, memoire_max_go)
+        calculer_toutes_les_pharmacies(base_de_travail, base_des_resultats, dossier_sortie / DOSSIER_SURPLUS_MEMOIRE,
+                                       nombre_processus, afficher)
+        debut = time.time()
+        lignes_dictionnaire = []
+        for base in (base_de_travail, base_des_resultats):
+            lignes_dictionnaire += exporter_tables(base, dossier_sortie, memoire_max_go)
+        # Tables par ordre alphabétique ; les colonnes gardent leur ordre dans chaque table.
+        dictionnaire = pd.DataFrame(sorted(lignes_dictionnaire, key=lambda ligne: ligne["table"]))
+        afficher(f"  {'export des tables':<34} {time.time() - debut:5.1f} s")
     finally:
-        base_de_travail.unlink(missing_ok=True)
-        Path(str(base_de_travail) + ".wal").unlink(missing_ok=True)
+        effacer_fichiers_de_travail(dossier_sortie)
     dictionnaire.to_csv(dossier_sortie / "dictionnaire_des_donnees.csv", sep=";", index=False, encoding="utf-8")
     tables = dictionnaire.groupby("table").nombre_lignes_table.first().astype(int).to_dict()
     manifeste = {"dossier_controle": str(dossier_controle), "tables": tables,

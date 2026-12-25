@@ -87,16 +87,26 @@ def demande_prevue(donnees: Donnees, date_reference: pd.Timestamp) -> dict:
     ventes["indice"] = indices.stack().reindex(
         pd.MultiIndex.from_frame(ventes[["categorie", "numero_semaine"]])).to_numpy()
     ventes["demande_desaisonnalisee"] = ventes["demande"] / ventes["indice"]
+    # Erreur d'une prévision « niveau glissant x saison » sur l'historique, pour tous les produits à la fois.
+    niveau_precedent = ventes.groupby("code_produit")["demande_desaisonnalisee"].shift(1)
+    niveau_glissant = (niveau_precedent.groupby(ventes["code_produit"]).rolling(SEMAINES_NIVEAU).mean()
+                       .reset_index(level=0, drop=True))
+    ventes["erreur"] = ventes["demande"] - niveau_glissant * ventes["indice"]
     semaines_a_venir = numeros_semaine_iso(date_reference, JOURS_SIMULES)
+    indices_a_venir = {categorie: indices.loc[categorie, semaines_a_venir].to_numpy() for categorie in indices.index}
 
+    # Tableaux numpy : bien plus rapides que pandas pour des calculs sur quelques valeurs par produit.
+    demandes = ventes["demande_desaisonnalisee"].to_numpy()
+    erreurs = ventes["erreur"].to_numpy()
+    categories = ventes["categorie"].to_numpy()
     resultat = {}
-    for code_produit, groupe in ventes.groupby("code_produit"):
-        niveau = groupe["demande_desaisonnalisee"].tail(SEMAINES_NIVEAU).mean()
-        # Erreur d'une prévision « niveau glissant x saison » sur l'historique.
-        prevision_passee = groupe["demande_desaisonnalisee"].shift(1).rolling(SEMAINES_NIVEAU).mean() * groupe["indice"]
-        ecart_type = (groupe["demande"] - prevision_passee).dropna().std()
-        ecart_type = max(ecart_type if pd.notna(ecart_type) else 0.0, 0.15 * niveau, 0.1)
-        par_jour = niveau * indices.loc[groupe["categorie"].iloc[0], semaines_a_venir].to_numpy() / 7
+    for code_produit, positions in ventes.groupby("code_produit").indices.items():
+        niveau = demandes[positions[-SEMAINES_NIVEAU:]].mean()
+        erreurs_connues = erreurs[positions]
+        erreurs_connues = erreurs_connues[~np.isnan(erreurs_connues)]
+        ecart_type = erreurs_connues.std(ddof=1) if len(erreurs_connues) > 1 else 0.0
+        ecart_type = max(ecart_type, 0.15 * niveau, 0.1)
+        par_jour = niveau * indices_a_venir[categories[positions[0]]] / 7
         resultat[code_produit] = (np.maximum(np.nan_to_num(par_jour), DEMANDE_PLANCHER_JOUR), ecart_type)
     return resultat
 
@@ -118,13 +128,21 @@ def fiabilite_fournisseurs(donnees: Donnees, date_reference: pd.Timestamp) -> di
     return fiabilite
 
 
-def commandes_ouvertes(donnees: Donnees, date_reference: pd.Timestamp) -> pd.DataFrame:
-    """Commandes passées, pas encore reçues, et encore susceptibles d'arriver."""
+def commandes_ouvertes(donnees: Donnees, date_reference: pd.Timestamp) -> dict[str, list[tuple[float, int]]]:
+    """Commandes passées, pas encore reçues, et encore susceptibles d'arriver.
+
+    Rend {produit: [(quantité commandée, jour d'arrivée prévu compté depuis date_reference), ...]}.
+    """
     commandes = donnees.commandes
     ouvertes = commandes[~commandes["numero_commande"].isin(donnees.receptions["numero_commande"])
                          & (commandes["date_reception_prevue"]
                             >= date_reference - pd.Timedelta(days=RETARD_MAXIMUM_JOURS))]
-    return ouvertes[["code_produit", "code_fournisseur", "quantite_commandee", "date_reception_prevue"]]
+    jours_prevus = (ouvertes["date_reception_prevue"] - date_reference).dt.days
+    par_produit: dict[str, list[tuple[float, int]]] = {}
+    for code_produit, quantite, jour_prevu in zip(ouvertes["code_produit"], ouvertes["quantite_commandee"],
+                                                  jours_prevus):
+        par_produit.setdefault(code_produit, []).append((float(quantite), int(jour_prevu)))
+    return par_produit
 
 
 def politique_de_commande(ventes: pd.DataFrame) -> pd.DataFrame:
@@ -161,39 +179,42 @@ def tirer_livraison(fiabilite: dict, jour_prevu: int, nombre_scenarios: int, gen
     return np.maximum(jour, 0), livree
 
 
-def simuler_produit(stock_depart, demande_par_jour, ecart_type_semaine, commandes, fiabilite, date_reference,
+def simuler_produit(stock_depart, demande_par_jour, ecart_type_semaine, commandes, fiabilite,
                     nombre_scenarios, generateur, regle=None, delai_jours=14, colis=1):
     """Simule nombre_scenarios trajectoires de stock, jour par jour.
 
+    commandes : commandes ouvertes du produit, liste de (quantité, jour d'arrivée prévu) ;
     regle=None : scénario « sans nouvelle commande » ;
     regle=(couverture_declenchement, couverture_visee) : chaque lundi, si la couverture prévue est sous le seuil,
     on recommande jusqu'à la couverture visée (arrondi au colis).
     Rend (probabilité de rupture par horizon, jour médian de la première rupture).
     """
     horizon_maximum = max(HORIZONS)
-    marge = horizon_maximum + 60                 # place pour les arrivées tardives
 
     # Demande journalière : loi Gamma (positive, asymétrique, adaptée aux ventes).
     moyenne_jour = demande_par_jour[:horizon_maximum]
     variance_jour = ecart_type_semaine ** 2 / 7
     demande = generateur.gamma(moyenne_jour ** 2 / variance_jour, variance_jour / moyenne_jour,
                                size=(nombre_scenarios, horizon_maximum))
+    # Un tableau par jour : la simulation avance jour par jour, les valeurs d'un jour sont côte à côte en mémoire.
+    demande = np.ascontiguousarray(demande.T)
 
-    livre = np.zeros((nombre_scenarios, marge))            # quantités réellement reçues
-    sortie_en_cours = np.zeros((nombre_scenarios, marge))  # quantités qui quittent l'en-cours
+    # La dernière ligne reçoit les arrivées après la simulation : elles ne changent pas le résultat.
+    livre = np.zeros((horizon_maximum + 1, nombre_scenarios))            # quantités réellement reçues
+    sortie_en_cours = np.zeros((horizon_maximum + 1, nombre_scenarios))  # quantités qui quittent l'en-cours
     scenarios = np.arange(nombre_scenarios)
 
     def planifier(quantite, jour_prevu):
-        quantite = np.broadcast_to(quantite, (nombre_scenarios,))
         jour, est_livree = tirer_livraison(fiabilite, jour_prevu, nombre_scenarios, generateur)
-        jour = np.minimum(jour, marge - 1)
-        np.add.at(livre, (scenarios, jour), quantite * est_livree)
+        jour = np.minimum(jour, horizon_maximum)
+        # Chaque scénario apparaît une seule fois : l'addition directe est exacte.
+        livre[jour, scenarios] += quantite * est_livree
         # Une commande perdue reste « en cours » jusqu'à sa date : le pharmacien l'attend.
-        np.add.at(sortie_en_cours, (scenarios, jour), quantite)
+        sortie_en_cours[jour, scenarios] += quantite
 
     en_cours = np.zeros(nombre_scenarios)
-    for quantite, date_prevue in zip(commandes["quantite_commandee"], commandes["date_reception_prevue"]):
-        planifier(float(quantite), (date_prevue - date_reference).days)
+    for quantite, jour_prevu in commandes:
+        planifier(quantite, jour_prevu)
         en_cours += quantite
 
     stock = np.full(nombre_scenarios, float(stock_depart))
@@ -209,12 +230,13 @@ def simuler_produit(stock_depart, demande_par_jour, ecart_type_semaine, commande
             if quantite.any():
                 planifier(quantite, jour + delai_jours)
                 en_cours += quantite
-        stock += livre[:, jour]
-        en_cours -= sortie_en_cours[:, jour]
-        stock -= demande[:, jour]
-        nouvelle_rupture = (stock <= 0) & np.isinf(premier_jour_rupture)
-        premier_jour_rupture[nouvelle_rupture] = jour + 1
-        stock = np.maximum(stock, 0)                    # pas de stock négatif : ventes perdues
+        stock += livre[jour]
+        en_cours -= sortie_en_cours[jour]
+        stock -= demande[jour]
+        en_rupture = stock <= 0
+        if en_rupture.any():
+            np.minimum(premier_jour_rupture, jour + 1, out=premier_jour_rupture, where=en_rupture)
+            stock[en_rupture] = 0                       # pas de stock négatif : ventes perdues
 
     return ({horizon: float((premier_jour_rupture <= horizon).mean()) for horizon in HORIZONS},
             float(np.median(premier_jour_rupture)))
@@ -239,7 +261,6 @@ def calculer_risques(donnees: Donnees, date_reference: pd.Timestamp | None = Non
     fiabilite = fiabilite_fournisseurs(donnees, date_reference)
     ouvertes = commandes_ouvertes(donnees, date_reference)
     regles = politique_de_commande(donnees.ventes)
-    regle_mediane = regles.median()
 
     etat = donnees.ventes[donnees.ventes["semaine"] == derniere_semaine].set_index("code_produit")
     deja_en_rupture = etat["stock_fin"] <= 0
@@ -247,24 +268,26 @@ def calculer_risques(donnees: Donnees, date_reference: pd.Timestamp | None = Non
 
     generateur = np.random.default_rng(graine)
     lignes = []
-    for code_produit, produit in etat.iterrows():
+    # Règle de chaque produit ; un produit jamais commandé prend la règle médiane de la pharmacie.
+    regles_par_produit = dict(zip(regles.index, zip(regles["couverture_declenchement"], regles["couverture_visee"])))
+    regle_mediane = (regles["couverture_declenchement"].median(), regles["couverture_visee"].median())
+    for code_produit, produit in zip(etat.index, etat.to_dict("records")):
         demande_par_jour, ecart_type = demandes[code_produit]
-        commandes_du_produit = ouvertes[ouvertes["code_produit"] == code_produit]
+        commandes_du_produit = ouvertes.get(code_produit, [])
         commun = dict(stock_depart=produit["stock_fin"], demande_par_jour=demande_par_jour,
                       ecart_type_semaine=ecart_type, commandes=commandes_du_produit,
                       fiabilite=fiabilite.get(produit["code_fournisseur"], FOURNISSEUR_INCONNU),
-                      date_reference=date_reference, nombre_scenarios=nombre_scenarios, generateur=generateur)
+                      nombre_scenarios=nombre_scenarios, generateur=generateur)
         probas_sans_commande = simuler_produit(**commun)[0] if sans_commande else {}
-        regle = regles.loc[code_produit] if code_produit in regles.index else regle_mediane
         probas, jour_median = simuler_produit(
-            **commun, regle=(regle["couverture_declenchement"], regle["couverture_visee"]),
+            **commun, regle=regles_par_produit.get(code_produit, regle_mediane),
             delai_jours=int(produit["delai_semaines"]) * 7, colis=int(produit["conditionnement"]))
         demande_jour_4_semaines = float(demande_par_jour[:28].mean())
         lignes.append({
             "code_produit": code_produit, "libelle": produit["libelle"], "categorie": produit["categorie"],
             "marque": produit["marque"], "code_fournisseur": produit["code_fournisseur"],
             "stock_actuel": int(produit["stock_fin"]),
-            "en_cours_fournisseur": int(commandes_du_produit["quantite_commandee"].sum()),
+            "en_cours_fournisseur": int(sum(quantite for quantite, _ in commandes_du_produit)),
             "demande_moyenne_jour": round(demande_jour_4_semaines, 2),
             "couverture_jours": round(produit["stock_fin"] / demande_jour_4_semaines, 1),
             **{f"proba_rupture_{horizon}j": round(probas[horizon], 3) for horizon in HORIZONS},
@@ -288,9 +311,9 @@ def calculer_risques(donnees: Donnees, date_reference: pd.Timestamp | None = Non
     return resultats, synthese
 
 
-# ---------- 5. Lecture des données et toutes les pharmacies ----------
+# ---------- 5. Lecture des données d'une pharmacie ----------
 REQUETE_VENTES = """
-    SELECT ventes.code_pharmacie, ventes.code_produit, ventes.semaine, ventes.demande, ventes.stock_fin,
+    SELECT ventes.code_produit, ventes.semaine, ventes.demande, ventes.stock_fin,
            ventes.en_cours_fournisseur, ventes.quantite_commandee,
            produits.libelle, produits.categorie, produits.marque,
            assortiment.code_fournisseur_habituel AS code_fournisseur,
@@ -301,59 +324,55 @@ REQUETE_VENTES = """
     JOIN dim_produit     AS produits    ON produits.code_produit = ventes.code_produit
     JOIN dim_assortiment AS assortiment ON assortiment.code_pharmacie = ventes.code_pharmacie
                                        AND assortiment.code_produit = ventes.code_produit
-    ORDER BY ventes.code_pharmacie, ventes.code_produit, ventes.semaine
+    WHERE ventes.code_pharmacie = $code_pharmacie
+    ORDER BY ventes.code_produit, ventes.semaine
 """
 
-# Une « commande » = un produit commandé une semaine donnée ; reçue quand toutes ses lignes sont reçues.
 REQUETE_COMMANDES = """
-    SELECT achats.code_pharmacie, achats.code_produit,
-           achats.code_produit || '-' || strftime(DATE_TRUNC('week', achats.date_commande), '%Y%m%d') AS numero_commande,
-           DATE_TRUNC('week', achats.date_commande)::DATE                            AS semaine_commande,
-           assortiment.code_fournisseur_habituel                                     AS code_fournisseur,
-           SUM(achats.quantite_commandee)                                            AS quantite_commandee,
-           MAX(achats.date_commande + fournisseurs.delai_livraison_jours)            AS date_reception_prevue,
-           BOOL_AND(achats.date_reception IS NOT NULL)                               AS est_recue,
-           MAX(achats.date_reception)                                                AS date_reception
-    FROM fait_achats AS achats
-    JOIN dim_fournisseur AS fournisseurs ON fournisseurs.code_fournisseur = achats.code_fournisseur
-    JOIN dim_assortiment AS assortiment ON assortiment.code_pharmacie = achats.code_pharmacie
-                                       AND assortiment.code_produit = achats.code_produit
-    GROUP BY achats.code_pharmacie, achats.code_produit, DATE_TRUNC('week', achats.date_commande),
-             assortiment.code_fournisseur_habituel
+    SELECT * EXCLUDE (code_pharmacie)
+    FROM preparation_commandes_semaine
+    WHERE code_pharmacie = $code_pharmacie
+    ORDER BY code_produit, semaine_commande
 """
 
 
-def lire_donnees(connexion) -> dict:
-    """{code pharmacie: Donnees}, lues dans la base (base de travail de la phase 2, ou base de la phase 3)."""
-    ventes = connexion.sql(REQUETE_VENTES).df()
+def lire_donnees(connexion, code_pharmacie: str) -> Donnees:
+    """Les données d'une pharmacie, lues dans la base de travail de la phase 2."""
+    ventes = connexion.execute(REQUETE_VENTES, {"code_pharmacie": code_pharmacie}).df()
     ventes["semaine"] = pd.to_datetime(ventes["semaine"])
     ventes["numero_semaine"] = ventes["semaine"].dt.isocalendar()["week"].astype(int)
-    commandes = connexion.sql(REQUETE_COMMANDES).df()
+    commandes = connexion.execute(REQUETE_COMMANDES, {"code_pharmacie": code_pharmacie}).df()
     for colonne in ("semaine_commande", "date_reception_prevue", "date_reception"):
         commandes[colonne] = pd.to_datetime(commandes[colonne])
     # La semaine de réception sert à mesurer les retards (comme en V2).
     commandes["semaine_reception"] = commandes["date_reception"] - pd.to_timedelta(
         commandes["date_reception"].dt.day_of_week, unit="D")
-    donnees = {}
-    for code_pharmacie, ventes_pharmacie in ventes.groupby("code_pharmacie"):
-        commandes_pharmacie = commandes[commandes["code_pharmacie"] == code_pharmacie]
-        receptions = commandes_pharmacie[commandes_pharmacie["est_recue"]][["numero_commande", "semaine_reception"]]
-        donnees[code_pharmacie] = Donnees(ventes=ventes_pharmacie.reset_index(drop=True),
-                                          commandes=commandes_pharmacie.reset_index(drop=True),
-                                          receptions=receptions.reset_index(drop=True))
-    return donnees
+    receptions = commandes[commandes["est_recue"]][["numero_commande", "semaine_reception"]].reset_index(drop=True)
+    return Donnees(ventes=ventes, commandes=commandes, receptions=receptions)
 
 
-def executer(connexion, afficher=print) -> None:
-    """Calcule le risque pour chaque pharmacie ; écrit analyse_risque_rupture et analyse_risque_rupture_synthese."""
-    from .prevision import enregistrer
-    tous_resultats, toutes_syntheses = [], []
-    for code_pharmacie, donnees in lire_donnees(connexion).items():
-        resultats, synthese = calculer_risques(donnees)
-        tous_resultats.append(resultats.assign(code_pharmacie=code_pharmacie))
-        toutes_syntheses.append({"code_pharmacie": code_pharmacie, **synthese})
-    resultats = pd.concat(tous_resultats, ignore_index=True)
-    colonnes = ["code_pharmacie"] + [colonne for colonne in resultats.columns if colonne != "code_pharmacie"]
-    enregistrer(connexion, "analyse_risque_rupture", resultats[colonnes])
-    enregistrer(connexion, "analyse_risque_rupture_synthese", pd.DataFrame(toutes_syntheses))
-    afficher(f"    {len(resultats)} produits simulés ({SIMULATIONS} scénarios chacun)")
+# Tables produites : colonnes et types.
+TABLES_PRODUITES = {
+    "analyse_risque_rupture": {
+        "code_pharmacie": "VARCHAR", "code_produit": "VARCHAR", "libelle": "VARCHAR", "categorie": "VARCHAR",
+        "marque": "VARCHAR", "code_fournisseur": "VARCHAR", "stock_actuel": "BIGINT",
+        "en_cours_fournisseur": "BIGINT", "demande_moyenne_jour": "DOUBLE", "couverture_jours": "DOUBLE",
+        **{f"proba_rupture_{horizon}j": "DOUBLE" for horizon in HORIZONS},
+        **{f"risque_{horizon}j": "VARCHAR" for horizon in HORIZONS},
+        **{f"proba_sans_commande_{horizon}j": "DOUBLE" for horizon in HORIZONS},
+        "jour_rupture_median": "DOUBLE"},
+    "analyse_risque_rupture_synthese": {
+        "code_pharmacie": "VARCHAR", "date_calcul": "DATE", "ruptures_actuelles": "BIGINT",
+        "produits_simules": "BIGINT",
+        **{f"rupture_probable_{horizon}j": "BIGINT" for horizon in HORIZONS},
+        **{f"a_surveiller_{horizon}j": "BIGINT" for horizon in HORIZONS}},
+}
+
+
+def calculer(connexion, code_pharmacie: str) -> dict[str, pd.DataFrame]:
+    """Risque de rupture d'une pharmacie : {nom de table: lignes}."""
+    donnees = lire_donnees(connexion, code_pharmacie)
+    if donnees.ventes.empty:
+        return {}
+    resultats, synthese = calculer_risques(donnees)
+    return {"analyse_risque_rupture": resultats, "analyse_risque_rupture_synthese": pd.DataFrame([synthese])}

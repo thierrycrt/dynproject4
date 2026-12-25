@@ -187,70 +187,54 @@ def prevoir_une_pharmacie(ventes: pd.DataFrame, semaines_de_test: int = SEMAINES
     return previsions, evaluation, erreur_par_categorie
 
 
-# ---------- 5. Toutes les pharmacies ----------
+# ---------- 5. Lecture des données d'une pharmacie ----------
 REQUETE_VENTES = """
-    SELECT ventes.code_pharmacie, ventes.code_produit, ventes.semaine, ventes.demande,
+    SELECT ventes.code_produit, ventes.semaine, ventes.demande,
            CASE WHEN diffusions.code_produit IS NULL THEN 0 ELSE 1 END AS mise_en_avant,
            produits.categorie,
            COALESCE(tarifs.prix_vente_ttc, produits.prix_public_conseille_ttc) AS prix_vente_ttc
     FROM fait_ventes_stock_semaine AS ventes
     JOIN dim_produit AS produits ON produits.code_produit = ventes.code_produit
-    LEFT JOIN (SELECT DISTINCT code_pharmacie, code_produit, semaine FROM fait_diffusions_semaine) AS diffusions
-           ON diffusions.code_pharmacie = ventes.code_pharmacie AND diffusions.code_produit = ventes.code_produit
-          AND diffusions.semaine = ventes.semaine
+    LEFT JOIN (SELECT DISTINCT code_produit, semaine
+               FROM fait_diffusions_semaine
+               WHERE code_pharmacie = $code_pharmacie) AS diffusions
+           ON diffusions.code_produit = ventes.code_produit AND diffusions.semaine = ventes.semaine
     -- Prix de la dernière année connue.
-    LEFT JOIN (SELECT code_pharmacie, code_produit, arg_max(prix_vente_ttc, annee) AS prix_vente_ttc
-               FROM dim_tarif_vente GROUP BY code_pharmacie, code_produit) AS tarifs
-           ON tarifs.code_pharmacie = ventes.code_pharmacie AND tarifs.code_produit = ventes.code_produit
-    ORDER BY ventes.code_pharmacie, ventes.code_produit, ventes.semaine
+    LEFT JOIN (SELECT code_produit, arg_max(prix_vente_ttc, annee) AS prix_vente_ttc
+               FROM dim_tarif_vente
+               WHERE code_pharmacie = $code_pharmacie
+               GROUP BY code_produit) AS tarifs
+           ON tarifs.code_produit = ventes.code_produit
+    WHERE ventes.code_pharmacie = $code_pharmacie
+    ORDER BY ventes.code_produit, ventes.semaine
 """
 
+# Tables produites : colonnes et types.
+TABLES_PRODUITES = {
+    "analyse_prevision_ventes": {
+        "code_pharmacie": "VARCHAR", "code_produit": "VARCHAR", "horizon": "BIGINT", "semaine_cible": "DATE",
+        "demande_derniere_semaine": "INTEGER", "moyenne_4_semaines": "DOUBLE", "demande_prevue": "DOUBLE"},
+    "analyse_prevision_evaluation": {
+        "code_pharmacie": "VARCHAR", "methode": "VARCHAR", "horizon": "VARCHAR", "mae": "DOUBLE",
+        "wape_pourcent": "DOUBLE", "biais_pourcent": "DOUBLE", "debut_test": "DATE", "fin_test": "DATE"},
+    "analyse_prevision_categories": {
+        "code_pharmacie": "VARCHAR", "categorie": "VARCHAR", "mae": "DOUBLE", "wape_pourcent": "DOUBLE",
+        "biais_pourcent": "DOUBLE"},
+}
 
-def executer(connexion, afficher=print) -> None:
-    """Prévision pour chaque pharmacie ; écrit les trois tables analyse_prevision_* dans la base de travail."""
-    ventes = connexion.sql(REQUETE_VENTES).df()
+
+def calculer(connexion, code_pharmacie: str) -> dict[str, pd.DataFrame]:
+    """Prévision d'une pharmacie : {nom de table: lignes}. Vide s'il y a trop peu d'historique."""
+    ventes = connexion.execute(REQUETE_VENTES, {"code_pharmacie": code_pharmacie}).df()
     ventes["semaine"] = pd.to_datetime(ventes["semaine"])
-    nombre_semaines = ventes["semaine"].nunique()
-    toutes_previsions, toutes_evaluations, toutes_categories = [], [], []
-    if nombre_semaines >= SEMAINES_MINIMUM:
-        for code_pharmacie, ventes_pharmacie in ventes.groupby("code_pharmacie"):
-            resultat = prevoir_une_pharmacie(ventes_pharmacie.drop(columns="code_pharmacie"))
-            if resultat is None:
-                continue
-            previsions, evaluation, categories = resultat
-            toutes_previsions.append(previsions.assign(code_pharmacie=code_pharmacie))
-            toutes_evaluations.append(evaluation.assign(code_pharmacie=code_pharmacie))
-            toutes_categories.append(categories.assign(code_pharmacie=code_pharmacie))
-    else:
-        afficher(f"    prévision ignorée : {nombre_semaines} semaines, il en faut au moins {SEMAINES_MINIMUM}")
-
-    tables = {
-        "analyse_prevision_ventes": (toutes_previsions, ["code_pharmacie", "code_produit", "horizon", "semaine_cible",
-                                                         "demande_derniere_semaine", "moyenne_4_semaines",
-                                                         "demande_prevue"]),
-        "analyse_prevision_evaluation": (toutes_evaluations, ["code_pharmacie", "methode", "horizon", "mae",
-                                                              "wape_pourcent", "biais_pourcent", "debut_test",
-                                                              "fin_test"]),
-        "analyse_prevision_categories": (toutes_categories, ["code_pharmacie", "categorie", "mae", "wape_pourcent",
-                                                             "biais_pourcent"]),
-    }
-    for nom_table, (morceaux, colonnes) in tables.items():
-        table = pd.concat(morceaux, ignore_index=True)[colonnes] if morceaux else pd.DataFrame(columns=colonnes)
+    if ventes["semaine"].nunique() < SEMAINES_MINIMUM:
+        return {}
+    resultat = prevoir_une_pharmacie(ventes)
+    if resultat is None:
+        return {}
+    previsions, evaluation, categories = resultat
+    for table in (evaluation, categories):
         for colonne in ("mae", "wape_pourcent", "biais_pourcent"):
-            if colonne in table:
-                table[colonne] = table[colonne].astype(float).round(2)
-        if "semaine_cible" in table:
-            table["semaine_cible"] = pd.to_datetime(table["semaine_cible"]).dt.date
-        enregistrer(connexion, nom_table, table)
-    afficher(f"    {len(toutes_evaluations)} pharmacies prévues")
-
-
-def enregistrer(connexion, nom_table: str, table: pd.DataFrame) -> None:
-    """Écrit un DataFrame comme table de la base de travail. Une table vide garde ses colonnes (texte)."""
-    if table.empty:
-        colonnes = ", ".join(f"{colonne} VARCHAR" for colonne in table.columns)
-        connexion.execute(f"CREATE OR REPLACE TABLE {nom_table} ({colonnes})")
-        return
-    connexion.register("table_a_enregistrer", table)
-    connexion.execute(f"CREATE OR REPLACE TABLE {nom_table} AS SELECT * FROM table_a_enregistrer")
-    connexion.unregister("table_a_enregistrer")
+            table[colonne] = table[colonne].astype(float).round(2)
+    return {"analyse_prevision_ventes": previsions, "analyse_prevision_evaluation": evaluation,
+            "analyse_prevision_categories": categories}

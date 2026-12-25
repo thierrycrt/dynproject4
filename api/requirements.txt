@@ -6,4 +6,5 @@ httpx>=0.27
 streamlit>=1.40
 altair>=5
 scikit-learn>=1.4     # la phase 2 (lancée par l'API) fait la prévision des ventes
+threadpoolctl>=3.1   # un cœur par processus en phase 2 (déjà installé avec scikit-learn)
 pytest>=8.0

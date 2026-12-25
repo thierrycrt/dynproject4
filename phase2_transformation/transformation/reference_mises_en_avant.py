@@ -100,18 +100,36 @@ def semaines_mises_en_avant(ventes_semaine: pd.DataFrame, diffusions_semaine: pd
             .sort_values(["code_pharmacie", "code_produit", "semaine"]).reset_index(drop=True))
 
 
-def executer(connexion, afficher=print) -> None:
-    """Lit les tables de la semaine dans la base de travail et y écrit analyse_semaines_mises_en_avant."""
-    ventes_semaine = connexion.sql(
-        "SELECT code_pharmacie, code_produit, semaine, demande FROM fait_ventes_stock_semaine").df()
-    diffusions_semaine = connexion.sql(
-        "SELECT code_pharmacie, code_produit, semaine FROM fait_diffusions_semaine").df()
+# Seuls les produits mis en avant sont lus. La dernière semaine est la même pour tous les produits.
+REQUETE_VENTES = """
+    SELECT ventes.code_pharmacie, ventes.code_produit, ventes.semaine, ventes.demande
+    FROM fait_ventes_stock_semaine AS ventes
+    WHERE ventes.code_pharmacie = $code_pharmacie
+      AND ventes.code_produit IN (SELECT code_produit FROM fait_diffusions_semaine
+                                  WHERE code_pharmacie = $code_pharmacie)
+    ORDER BY ventes.code_produit, ventes.semaine
+"""
+REQUETE_DIFFUSIONS = """
+    SELECT DISTINCT code_pharmacie, code_produit, semaine
+    FROM fait_diffusions_semaine
+    WHERE code_pharmacie = $code_pharmacie
+    ORDER BY code_produit, semaine
+"""
+
+# Table produite : colonnes et types.
+TABLES_PRODUITES = {
+    "analyse_semaines_mises_en_avant": {
+        "code_pharmacie": "VARCHAR", "code_produit": "VARCHAR", "semaine": "DATE", "statut": "VARCHAR",
+        "numero_bloc": "BIGINT", "reference_sans_mise_en_avant": "DOUBLE"},
+}
+
+
+def calculer(connexion, code_pharmacie: str) -> dict[str, pd.DataFrame]:
+    """Semaines mises en avant d'une pharmacie, et leur référence : {nom de table: lignes}."""
+    ventes_semaine = connexion.execute(REQUETE_VENTES, {"code_pharmacie": code_pharmacie}).df()
+    diffusions_semaine = connexion.execute(REQUETE_DIFFUSIONS, {"code_pharmacie": code_pharmacie}).df()
+    if ventes_semaine.empty:
+        return {}
     for table in (ventes_semaine, diffusions_semaine):
         table["semaine"] = pd.to_datetime(table["semaine"])
-    resultat = semaines_mises_en_avant(ventes_semaine, diffusions_semaine)
-    resultat["semaine"] = resultat["semaine"].dt.date
-    connexion.register("resultat_semaines_mises_en_avant", resultat)
-    connexion.execute("CREATE OR REPLACE TABLE analyse_semaines_mises_en_avant AS "
-                      "SELECT * FROM resultat_semaines_mises_en_avant")
-    connexion.unregister("resultat_semaines_mises_en_avant")
-    afficher(f"    {len(resultat)} semaines de mise en avant et semaines suivantes")
+    return {"analyse_semaines_mises_en_avant": semaines_mises_en_avant(ventes_semaine, diffusions_semaine)}

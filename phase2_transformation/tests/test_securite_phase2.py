@@ -57,6 +57,22 @@ def test_une_requete_ne_peut_pas_lire_un_fichier(chaine, tmp_path, monkeypatch):
         execution.charger_et_transformer(chaine["controle"] / "propre", tmp_path / "travail.duckdb", sans_message)
 
 
+def test_une_requete_ne_peut_pas_changer_les_reglages(chaine, tmp_path, monkeypatch):
+    """Les réglages de sécurité sont verrouillés avant les requêtes."""
+    requete_piege = tmp_path / "99_piege.sql"
+    requete_piege.write_text("SET allowed_directories = ['/'];", encoding="utf-8")
+    monkeypatch.setattr(execution, "fichiers_sql", lambda: [requete_piege])
+    with pytest.raises(duckdb.Error):
+        execution.charger_et_transformer(chaine["controle"] / "propre", tmp_path / "travail.duckdb", sans_message)
+
+
+@pytest.mark.parametrize("option", ["--memoire-max-go", "--processus"])
+def test_refuse_une_option_nulle(chaine, tmp_path, option):
+    with pytest.raises(SystemExit):
+        transformer.main(["--controle", str(chaine["controle"]), "--sortie", str(tmp_path / "sortie"), option, "0"])
+    assert not (tmp_path / "sortie").exists()
+
+
 def test_refuse_une_sortie_dans_le_dossier_de_la_phase1(chaine):
     with pytest.raises(SystemExit):
         transformer.verifier_dossiers(chaine["controle"], chaine["controle"] / "entrepot", remplacer=False)

@@ -14,19 +14,34 @@ flowchart LR
     E --> F[Parquet + CSV]
 ```
 
-1. **Chargement** : les fichiers Parquet propres de la phase 1 sont chargés en texte dans DuckDB.
-   Ensuite, DuckDB perd le droit de toucher aux fichiers.
+1. **Lecture** : DuckDB lit directement les fichiers Parquet propres de la phase 1, sans les copier.
+   Il n'a pas le droit de toucher aux autres fichiers.
 2. **Typage** (`01_preparation.sql`) : chaque colonne reçoit son type (date, entier, nombre), de façon visible.
 3. **Dimensions** (`02_dimensions.sql`) : calendrier, produits, pharmacies, fournisseurs, emplacements.
-4. **Faits** (`03_faits.sql`) : ventes (ligne, ticket, jour), achats, stock, démarque, mises en avant.
+4. **Faits** (`03_faits.sql`, puis `03_ventes_par_lot.sql`) : ventes (ligne, ticket, jour), achats, stock,
+   démarque, mises en avant.
 5. **Analyses** (`04` à `06`) : des tables prêtes à afficher.
-6. **Semaines** (`07_semaines.sql`) : ventes, manquants et stock de chaque produit, semaine par semaine.
-7. **Analyses reprises de la V2**, en Python, dans la même base de travail (toujours sans accès aux fichiers) :
+6. **Semaines** (`07_semaines.sql`, puis `07_semaines_par_lot.sql`) : ventes, manquants et stock de chaque produit, semaine par semaine.
+7. **Analyses reprises de la V2**, en Python, une pharmacie à la fois et sur plusieurs cœurs (sans accès aux fichiers) :
    * `reference_mises_en_avant.py` : ventes attendues sans tête de gondole ni vitrine (l'an dernier × tendance) ;
    * `prevision.py` : prévision des 4 prochaines semaines (gradient boosting, un modèle par pharmacie),
      comparée à trois méthodes simples sur les 26 dernières semaines ;
    * `risque_rupture.py` : probabilité de rupture à 15, 30 et 60 jours (1 000 scénarios simulés par produit).
 8. **Export** : Parquet pour tout, CSV en plus pour les analyses.
+
+## Tenir sur un gros jeu de données
+
+La mémoire ne doit pas dépendre du nombre de pharmacies. Trois moyens :
+
+* **Par lots** : les fichiers SQL dont le nom finit par `_par_lot` sont lancés une fois par lot de 50 pharmacies.
+  La table `lot_de_pharmacies` contient le lot en cours.
+* **Une pharmacie à la fois** en Python : chaque processus lit une pharmacie, calcule, rend ses résultats, puis passe
+  à la suivante. Il y a un processus par cœur. Les processus lisent la base de travail ; le programme principal écrit.
+* **Mémoire limitée** : au-delà de sa limite, DuckDB écrit le surplus dans `surplus_memoire/`, effacé à la fin.
+
+Le résultat ne dépend ni de la taille des lots, ni du nombre de processus : c'est vérifié par les tests.
+Les tirages au hasard du risque de rupture partent du même nombre pour chaque pharmacie, et les commandes sont lues
+dans un ordre fixe : deux lancements donnent les mêmes probabilités.
 
 ## Le schéma en étoile
 
@@ -53,6 +68,7 @@ Les tickets ne disent pas si un produit était en tête de gondole. Il faut donc
 1. **Avant** : rythme de vente du produit dans la pharmacie, sur les 28 jours précédents.
 2. **Témoins** : le même produit, aux mêmes dates, dans les pharmacies qui ne le mettent pas en avant.
    Leur évolution entre « avant » et « pendant » mesure la saison et la tendance.
+   Pour aller vite : ventes des témoins = ventes de toutes les pharmacies − ventes de celles qui le mettent en avant.
 3. **Ventes attendues sans mise en avant** = rythme avant × jours pendant × évolution des témoins.
 4. **Effet** = ventes réelles ÷ ventes attendues. Exemple : 1,8 = +80 %.
 

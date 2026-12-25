@@ -31,7 +31,9 @@ def test_toutes_les_tables_produites(chaine):
     assert produites == TABLES_ATTENDUES
     dictionnaire = pd.read_csv(chaine["entrepot"] / "dictionnaire_des_donnees.csv", sep=";")
     assert set(dictionnaire.table) == TABLES_ATTENDUES
-    assert not (chaine["entrepot"] / "transformation_en_cours.duckdb").exists()
+    # Les fichiers de travail sont effacés.
+    assert {element.name for element in chaine["entrepot"].iterdir()} == {
+        "etoile", "analyses", "dictionnaire_des_donnees.csv", "manifeste.json"}
 
 
 def test_aucune_ligne_de_vente_perdue(chaine, requete):

@@ -1,27 +1,7 @@
 -- =============================================================================
--- 03 — Tables de faits : ce qui s'est passé (ventes, achats, stock).
+-- 03 — Tables de faits : ce qui s'est passé (tickets, achats, stock).
+--      Les ventes ligne par ligne et jour par jour sont dans 03_ventes_par_lot.sql.
 -- =============================================================================
-
--- Une ligne par ligne de ticket, avec les montants hors taxes et la marge estimée.
-CREATE OR REPLACE TABLE fait_lignes_ventes AS
-SELECT lignes.code_ticket,
-       lignes.numero_ligne,
-       lignes.code_pharmacie,
-       lignes.code_produit,
-       lignes.date_vente,
-       tickets.heure_vente,
-       tickets.mode_paiement,
-       lignes.quantite,
-       lignes.prix_unitaire_ttc,
-       lignes.remise_ttc,
-       lignes.montant_ttc,
-       ROUND(lignes.montant_ttc / (1 + produits.taux_tva / 100), 2)                     AS montant_ht,
-       ROUND(lignes.quantite * produits.prix_achat_ht, 2)                               AS cout_achat_ht,
-       ROUND(lignes.montant_ttc / (1 + produits.taux_tva / 100)
-             - lignes.quantite * produits.prix_achat_ht, 2)                             AS marge_estimee_ht
-FROM preparation_lignes_tickets AS lignes
-JOIN preparation_tickets  AS tickets  ON tickets.code_ticket = lignes.code_ticket
-JOIN preparation_produits AS produits ON produits.code_produit = lignes.code_produit;
 
 -- Une ligne par ticket.
 CREATE OR REPLACE TABLE fait_tickets AS
@@ -29,35 +9,6 @@ SELECT code_ticket, code_pharmacie, date_vente, heure_vente,
        CAST(LEFT(heure_vente, 2) AS INTEGER) AS heure,
        nombre_lignes, nombre_articles, remise_ttc, montant_ttc, mode_paiement
 FROM preparation_tickets;
-
--- Ventes par pharmacie, produit et jour, avec la mise en avant éventuelle ce jour-là.
-CREATE OR REPLACE TABLE fait_ventes_jour AS
-WITH ventes AS (
-    SELECT code_pharmacie, code_produit, date_vente,
-           SUM(quantite)                  AS quantite_vendue,
-           SUM(montant_ttc)               AS montant_ttc,
-           SUM(montant_ht)                AS montant_ht,
-           SUM(marge_estimee_ht)          AS marge_estimee_ht,
-           COUNT(DISTINCT code_ticket)    AS nombre_tickets
-    FROM fait_lignes_ventes
-    GROUP BY code_pharmacie, code_produit, date_vente
-),
-mises_en_avant AS (
-    -- Si un produit est à la fois en tête de gondole et en vitrine, la tête de gondole l'emporte.
-    SELECT ventes.code_pharmacie, ventes.code_produit, ventes.date_vente,
-           MIN(diffusions.type_emplacement) AS type_mise_en_avant
-    FROM ventes
-    JOIN preparation_diffusions AS diffusions
-      ON diffusions.code_pharmacie = ventes.code_pharmacie
-     AND diffusions.code_produit   = ventes.code_produit
-     AND ventes.date_vente BETWEEN diffusions.date_debut AND diffusions.date_fin
-    GROUP BY ventes.code_pharmacie, ventes.code_produit, ventes.date_vente
-)
-SELECT ventes.*,
-       mises_en_avant.type_mise_en_avant IS NOT NULL AS est_mis_en_avant,
-       mises_en_avant.type_mise_en_avant
-FROM ventes
-LEFT JOIN mises_en_avant USING (code_pharmacie, code_produit, date_vente);
 
 -- Une ligne par ligne de commande, avec ce qui a été reçu.
 CREATE OR REPLACE TABLE fait_achats AS
@@ -113,3 +64,34 @@ CREATE OR REPLACE TABLE fait_diffusions AS
 SELECT code_diffusion, code_pharmacie, code_emplacement, type_emplacement, code_produit,
        date_debut, date_fin, nombre_semaines, code_campagne
 FROM preparation_diffusions;
+
+-- Les deux tables des ventes : créées vides ici, remplies lot par lot dans 03_ventes_par_lot.sql.
+CREATE OR REPLACE TABLE fait_lignes_ventes (
+    code_ticket       VARCHAR,
+    numero_ligne      INTEGER,
+    code_pharmacie    VARCHAR,
+    code_produit      VARCHAR,
+    date_vente        DATE,
+    heure_vente       VARCHAR,
+    mode_paiement     VARCHAR,
+    quantite          INTEGER,
+    prix_unitaire_ttc DOUBLE,
+    remise_ttc        DOUBLE,
+    montant_ttc       DOUBLE,
+    montant_ht        DOUBLE,
+    cout_achat_ht     DOUBLE,
+    marge_estimee_ht  DOUBLE
+);
+
+CREATE OR REPLACE TABLE fait_ventes_jour (
+    code_pharmacie     VARCHAR,
+    code_produit       VARCHAR,
+    date_vente         DATE,
+    quantite_vendue    HUGEINT,
+    montant_ttc        DOUBLE,
+    montant_ht         DOUBLE,
+    marge_estimee_ht   DOUBLE,
+    nombre_tickets     BIGINT,
+    est_mis_en_avant   BOOLEAN,
+    type_mise_en_avant VARCHAR
+);

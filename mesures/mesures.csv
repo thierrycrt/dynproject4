@@ -8,3 +8,4 @@ date_mesure;etiquette;systeme;nombre_coeurs;ram_totale_go;dossier_donnees;nombre
 2026-12-24T18:52:19;v4-phase1-duckdb;Linux 7.0.0-48-generic;4;15.5;mesure_21;21;0.49;1;Extraction et contrôle;61.0;626;True
 2026-12-24T18:52:19;v4-phase1-duckdb;Linux 7.0.0-48-generic;4;15.5;mesure_21;21;0.49;2;Transformation;784.3;3562;True
 2026-12-24T18:52:19;v4-phase1-duckdb;Linux 7.0.0-48-generic;4;15.5;mesure_21;21;0.49;3;Chargement de la base;7.6;599;True
+2026-12-25T11:31:49;v4-phase2-lots;Linux 7.0.0-48-generic;4;15.5;data;21;0.49;2;Transformation;1.9;212;False
