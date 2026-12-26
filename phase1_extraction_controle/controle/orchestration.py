@@ -13,7 +13,7 @@ from pathlib import Path
 import duckdb
 
 from .base_de_travail import chemin_sql, ouvrir_base_de_travail, texte_sql
-from .rapport import compter_par_regle, ecrire_rapport_html, resumer
+from .rapport import compter_par_regle, ecrire_rapport_html, nombre_de_lignes_par_statut, resumer
 from .regles import ISOLE, PROPRE, REJETE
 from .schemas import TABLES
 from .traitement import ControleTable
@@ -66,8 +66,8 @@ def controler_jeu(connexion: duckdb.DuckDBPyConnection, dossier_source: Path, do
             controles["tickets"].rejeter_si_absent(controle, ("code_ticket",), ("code_ticket",),
                                                    "TICKET_SANS_LIGNE_VALIDE", "aucune ligne valide pour ce ticket")
         controles[table.nom] = controle
-        nombre_par_statut = compter_par_regle(connexion, controle).groupby("statut").nombre_lignes.sum()
-        afficher(f"  {table.nom:<28} {nombre_par_statut.sum():>11} lignes  "
+        nombre_par_statut = nombre_de_lignes_par_statut(compter_par_regle(connexion, controle))
+        afficher(f"  {table.nom:<28} {sum(nombre_par_statut.values()):>11} lignes  "
                  f"{nombre_par_statut.get(REJETE, 0):>8} rejetées  {nombre_par_statut.get(ISOLE, 0):>8} isolées  "
                  f"{time.time() - heure_depart:7.1f} s")
     return controles
@@ -134,7 +134,7 @@ def ecrire_resultats(connexion: duckdb.DuckDBPyConnection, controles: dict[str, 
     comptes_par_table = {nom: compter_par_regle(connexion, controle) for nom, controle in controles.items()}
     for nom, controle in controles.items():
         ecrire_lignes_propres(connexion, controle, dossier_sortie)
-        statuts_presents = set(comptes_par_table[nom].statut)
+        statuts_presents = set(comptes_par_table[nom]["statut"])
         if ISOLE in statuts_presents:
             ecrire_lignes_arretees(connexion, controle, dossier_sortie, ISOLE, "isoles")
         if REJETE in statuts_presents:
@@ -142,16 +142,16 @@ def ecrire_resultats(connexion: duckdb.DuckDBPyConnection, controles: dict[str, 
     ecrire_corrections(connexion, dossier_sortie)
 
     par_table, par_regle = resumer(connexion, comptes_par_table)
-    par_table.to_csv(dossier_sortie / "resume_par_table.csv", sep=";", index=False, encoding="utf-8")
-    par_regle.to_csv(dossier_sortie / "resume_par_regle.csv", sep=";", index=False, encoding="utf-8")
+    par_table.write_csv(dossier_sortie / "resume_par_table.csv", separator=";")
+    par_regle.write_csv(dossier_sortie / "resume_par_regle.csv", separator=";")
     ecrire_rapport_html(connexion, dossier_sortie / "rapport_qualite.html", par_table, par_regle, controles,
                         date_extraction)
     return {
-        "lignes_lues": int(par_table.lignes_lues.sum()),
-        "lignes_propres": int(par_table.lignes_propres.sum()),
-        "lignes_isolees": int(par_table.lignes_isolees.sum()),
-        "lignes_rejetees": int(par_table.lignes_rejetees.sum()),
-        "valeurs_corrigees": int(par_table.valeurs_corrigees.sum()),
+        "lignes_lues": par_table["lignes_lues"].sum(),
+        "lignes_propres": par_table["lignes_propres"].sum(),
+        "lignes_isolees": par_table["lignes_isolees"].sum(),
+        "lignes_rejetees": par_table["lignes_rejetees"].sum(),
+        "valeurs_corrigees": par_table["valeurs_corrigees"].sum(),
     }
 
 

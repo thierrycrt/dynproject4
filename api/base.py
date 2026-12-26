@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import duckdb
-import pandas as pd
+import polars as pl
 from fastapi import HTTPException, Request, status
 
 
@@ -32,6 +32,6 @@ def connexion_lecture(requete: Request) -> Iterator[duckdb.DuckDBPyConnection]:
         connexion.close()
 
 
-def en_dictionnaires(tableau: pd.DataFrame) -> list[dict]:
+def en_dictionnaires(tableau: pl.DataFrame) -> list[dict]:
     """Lignes d'un tableau -> liste de dictionnaires, avec None à la place des valeurs manquantes."""
-    return tableau.astype(object).where(tableau.notna(), None).to_dict(orient="records")
+    return tableau.to_dicts()

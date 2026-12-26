@@ -22,10 +22,11 @@ import argparse
 import sys
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # dossier de la phase 3 (pages_html)
 
+from affichage.tableaux import csv_pour_excel, tableau_de_lignes  # noqa: E402
 from pages_html import calculs, rendu  # noqa: E402
 from pages_html.options import (ErreurDeChoix, TABLES_PREVISION, ajouter_options_communes,  # noqa: E402
                                 ouvrir_base, verifier_tables)
@@ -50,7 +51,7 @@ def generer(connexion, code_pharmacie: str, sortie: Path, avec_csv: bool = False
     chemins = [rendu.page_prevision_ventes(prevision, calculs.nom_de_la_pharmacie(connexion, code_pharmacie),
                                            sortie / f"prevision_ventes_{code_pharmacie}.html")]
     if avec_csv:
-        # Une ligne par produit, une colonne par semaine prévue. Format français pour Excel.
+        # Une ligne par produit, une colonne par semaine prévue.
         lignes = [{"code_produit": produit["code_produit"], "libelle": produit["libelle"], "categorie": produit["categorie"],
                    "moyenne_4_semaines": produit["moyenne_4_semaines"],
                    **{f"prevu_{semaine}": valeur for semaine, valeur in zip(prevision["semaines_prevues"], produit["demande_prevue"])},
@@ -58,7 +59,7 @@ def generer(connexion, code_pharmacie: str, sortie: Path, avec_csv: bool = False
                    "en_cours_fournisseur": produit["en_cours_fournisseur"], "manque_estime": produit["manque_estime"]}
                   for produit in prevision["produits"]]
         chemin_csv = sortie / f"prevision_ventes_{code_pharmacie}.csv"
-        pd.DataFrame(lignes).to_csv(chemin_csv, sep=";", decimal=",", index=False, encoding="utf-8-sig")
+        chemin_csv.write_bytes(csv_pour_excel(tableau_de_lignes(lignes)))
         chemins.append(chemin_csv)
     for chemin in chemins:
         afficher(f"Fichier : {chemin}")
@@ -77,7 +78,7 @@ def main(arguments: list[str] | None = None) -> int:
         verifier_tables(connexion, TABLES_PREVISION)
         if options.toutes:
             liste = calculs.pharmacies(connexion)
-            codes = list(liste.loc[~liste["est_pharmacie_test"], "code_pharmacie"])
+            codes = list(liste.filter(~pl.col("est_pharmacie_test"))["code_pharmacie"])
         else:
             codes = [options.pharmacie or calculs.pharmacie_par_defaut(connexion)]
         pages = []

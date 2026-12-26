@@ -134,6 +134,7 @@ Différences avec la V2 : pas de colonne « promo » (la V3 n'a pas de données 
 | `chargement/chargement.py` | construction et vérification de la base |
 | `tableau_de_bord.py` | pages du tableau de bord |
 | `affichage/requetes.py` | toutes les requêtes SQL du tableau de bord |
+| `affichage/tableaux.py` | tableaux Polars : lecture, CSV pour Excel, affichage dans le terminal |
 | `affichage/graphiques.py` | graphiques (couleurs testées pour le daltonisme) |
 | `affichage/onglets_analyses.py` | les 5 onglets repris de la V2 (moyenne produit, ventes TG, TG globales, rupture, prévision) |
 | `affichage/tuile.py`, `affichage/modeles/tuile.html.j2` | tuile « Couverture produits à risque » de la V2 (affichée avec `st.html`, sans JavaScript) |

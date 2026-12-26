@@ -14,7 +14,8 @@ import shutil
 import time
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
+import polars.selectors as colonnes_de_type
 
 from .base_de_travail import chemin_sql, ouvrir_base, verrouiller
 from .calcul_par_pharmacie import calculer_toutes_les_pharmacies
@@ -34,8 +35,6 @@ DOSSIER_SURPLUS_MEMOIRE = "surplus_memoire"
 # Les fichiers SQL dont le nom finit ainsi sont lancés une fois par lot de pharmacies.
 FIN_DU_NOM_PAR_LOT = "_par_lot.sql"
 PHARMACIES_PAR_LOT = 50
-# Les fichiers CSV sont écrits par morceaux de quelques milliers de lignes.
-BLOCS_PAR_MORCEAU_CSV = 50
 
 
 def fichiers_sql() -> list[Path]:
@@ -86,22 +85,16 @@ def charger_et_transformer(dossier_propre: Path, base_de_travail: Path, afficher
         connexion.close()
 
 
-def ecrire_csv(connexion, nom_table: str, fichier: Path) -> None:
-    """Écrit une table en CSV lisible dans Excel, morceau par morceau."""
-    table = connexion.table(nom_table)
-    # Un entier s'écrit toujours « 5 », jamais « 5,0 », même si un morceau contient des cases vides.
-    colonnes_entieres = {nom_colonne: "Int64" for nom_colonne, type_colonne in zip(table.columns, table.types)
-                         if str(type_colonne) in ("INTEGER", "BIGINT")}
-    lecture = connexion.execute(f"SELECT * FROM {nom_table}")
-    premier_morceau = True
-    with open(fichier, "w", encoding="utf-8", newline="") as ecriture:
-        while True:
-            morceau = lecture.fetch_df_chunk(BLOCS_PAR_MORCEAU_CSV)
-            if morceau.empty and not premier_morceau:
-                break
-            morceau = morceau.astype(colonnes_entieres)
-            morceau.to_csv(ecriture, sep=";", decimal=",", index=False, header=premier_morceau)
-            premier_morceau = False
+def ecrire_csv(fichier_parquet: Path, fichier_csv: Path) -> None:
+    """Recopie un fichier Parquet en CSV lisible dans Excel : « ; », virgule décimale, vrai/faux en True/False.
+
+    Polars lit et écrit morceau par morceau : une grande table ne remplit pas la mémoire.
+    """
+    (pl.scan_parquet(fichier_parquet)
+     .with_columns(colonnes_de_type.decimal().cast(pl.Float64))
+     .with_columns(colonnes_de_type.boolean().replace_strict({True: "True", False: "False"}, return_dtype=pl.String),
+                   colonnes_de_type.string().replace("", None))        # un texte vide s'écrit sans guillemets
+     .sink_csv(fichier_csv, separator=";", decimal_comma=True))
 
 
 def exporter_tables(base: Path, dossier_sortie: Path, memoire_max_go: int | None = None) -> list[dict]:
@@ -121,9 +114,10 @@ def exporter_tables(base: Path, dossier_sortie: Path, memoire_max_go: int | None
             sous_dossier = dossier_sortie / ("analyses" if nom_table.startswith("analyse_") else "etoile")
             sous_dossier.mkdir(parents=True, exist_ok=True)
             table = connexion.table(nom_table)
-            table.write_parquet(str(sous_dossier / f"{nom_table}.parquet"))
+            fichier_parquet = sous_dossier / f"{nom_table}.parquet"
+            table.write_parquet(str(fichier_parquet))
             if nom_table.startswith("analyse_"):
-                ecrire_csv(connexion, nom_table, sous_dossier / f"{nom_table}.csv")
+                ecrire_csv(fichier_parquet, fichier_parquet.with_suffix(".csv"))
             nombre_lignes = connexion.sql(f"SELECT COUNT(*) FROM {nom_table}").fetchall()[0][0]
             for nom_colonne, type_colonne in zip(table.columns, table.types):
                 lignes_dictionnaire.append({"table": nom_table, "colonne": nom_colonne, "type": str(type_colonne),
@@ -160,12 +154,12 @@ def executer_phase2(dossier_controle: Path, dossier_sortie: Path, afficher=print
         for base in (base_de_travail, base_des_resultats):
             lignes_dictionnaire += exporter_tables(base, dossier_sortie, memoire_max_go)
         # Tables par ordre alphabétique ; les colonnes gardent leur ordre dans chaque table.
-        dictionnaire = pd.DataFrame(sorted(lignes_dictionnaire, key=lambda ligne: ligne["table"]))
+        dictionnaire = pl.DataFrame(sorted(lignes_dictionnaire, key=lambda ligne: ligne["table"]))
         afficher(f"  {'export des tables':<34} {time.time() - debut:5.1f} s")
     finally:
         effacer_fichiers_de_travail(dossier_sortie)
-    dictionnaire.to_csv(dossier_sortie / "dictionnaire_des_donnees.csv", sep=";", index=False, encoding="utf-8")
-    tables = dictionnaire.groupby("table").nombre_lignes_table.first().astype(int).to_dict()
+    dictionnaire.write_csv(dossier_sortie / "dictionnaire_des_donnees.csv", separator=";")
+    tables = dict(dictionnaire.select("table", "nombre_lignes_table").unique(maintain_order=True).iter_rows())
     manifeste = {"dossier_controle": str(dossier_controle), "tables": tables,
                  "duree_secondes": round(time.time() - heure_depart, 1)}
     (dossier_sortie / "manifeste.json").write_text(json.dumps(manifeste, ensure_ascii=False, indent=2), encoding="utf-8")

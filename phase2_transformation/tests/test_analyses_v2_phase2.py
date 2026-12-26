@@ -1,13 +1,21 @@
 """Tests des analyses reprises de la V2 : semaines, référence sans mise en avant, prévision, risque de rupture."""
 from __future__ import annotations
 
+import datetime as dt
+
 import numpy as np
-import pandas as pd
+import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from transformation import prevision, reference_mises_en_avant, risque_rupture
 
-SEMAINE = pd.Timedelta(weeks=1)
+SEMAINE = dt.timedelta(weeks=1)
+
+
+def semaines_a_partir_de(premier_lundi: dt.date, nombre: int) -> list[dt.date]:
+    """Les lundis de semaines qui se suivent."""
+    return [premier_lundi + rang * SEMAINE for rang in range(nombre)]
 
 
 # ---------------- ventes et stock par semaine (07_semaines.sql et 07_semaines_par_lot.sql) ----------------
@@ -55,22 +63,22 @@ def test_diffusions_par_semaine(requete):
 
 # ---------------- référence sans mise en avant ----------------
 def test_blocs_consecutifs():
-    lundi = pd.Timestamp("2025-03-03")
+    lundi = dt.date(2025, 3, 3)
     semaines = [lundi, lundi + SEMAINE, lundi + 4 * SEMAINE]
     assert reference_mises_en_avant.blocs_consecutifs(semaines) == [[lundi, lundi + SEMAINE], [lundi + 4 * SEMAINE]]
 
 
 def test_reference_d_un_bloc_calculee_a_la_main():
     """Demande de 10 il y a un an, 20 cette année : niveau x2, donc référence = 10 x 2 = 20."""
-    semaines = pd.date_range("2024-01-01", periods=80, freq="7D")
-    demande = pd.Series([10.0] * 52 + [20.0] * 28, index=semaines)
+    semaines = semaines_a_partir_de(dt.date(2024, 1, 1), 80)
+    demande = dict(zip(semaines, [10.0] * 52 + [20.0] * 28))
     bloc = [semaines[70], semaines[71]]
     assert reference_mises_en_avant.reference_du_bloc(demande, bloc) == [20.0, 20.0]
 
 
 def test_reference_sans_historique_moyenne_des_4_semaines():
-    semaines = pd.date_range("2025-01-06", periods=10, freq="7D")
-    demande = pd.Series([4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 2, 2, 2, 2], index=semaines)
+    semaines = semaines_a_partir_de(dt.date(2025, 1, 6), 10)
+    demande = dict(zip(semaines, [4.0, 8.0, 12.0, 16.0, 20.0, 24.0, 2, 2, 2, 2]))
     assert reference_mises_en_avant.reference_du_bloc(demande, [semaines[6]]) == [(12 + 16 + 20 + 24) / 4]
 
 
@@ -97,39 +105,40 @@ def test_mise_en_avant_vend_plus_que_la_reference(requete):
 
 # ---------------- prévision ----------------
 def ventes_un_produit(demande):
-    semaines = pd.date_range("2024-01-01", periods=len(demande), freq="7D")
-    return pd.DataFrame({"code_produit": "P1", "semaine": semaines, "demande": demande, "mise_en_avant": 0,
+    semaines = semaines_a_partir_de(dt.date(2024, 1, 1), len(demande))
+    return pl.DataFrame({"code_produit": "P1", "semaine": semaines, "demande": demande, "mise_en_avant": 0,
                          "categorie": "Solaire", "prix_vente_ttc": 10.0})
 
 
 def test_les_variables_n_utilisent_pas_l_avenir():
     """Changer la demande APRÈS l'origine ne change aucune variable de cette origine (seulement la cible)."""
     demande = list(range(10, 130))
-    origine = pd.Timestamp("2024-01-01") + 100 * SEMAINE
+    origine = dt.date(2024, 1, 1) + 100 * SEMAINE
     avant = prevision.table_apprentissage(ventes_un_produit(demande))
     apres = prevision.table_apprentissage(ventes_un_produit(demande[:101] + [999] * 19))
     variables = [nom for nom in prevision.VARIABLES if nom not in ("mise_en_avant_cible", "horizon")]
-    pd.testing.assert_frame_equal(avant[avant["semaine"] == origine].set_index("horizon")[variables],
-                                  apres[apres["semaine"] == origine].set_index("horizon")[variables])
+    assert len(avant.filter(semaine=origine)) == 4                       # les 4 horizons
+    assert_frame_equal(avant.filter(semaine=origine).select("horizon", *variables),
+                       apres.filter(semaine=origine).select("horizon", *variables))
 
 
 def test_la_cible_est_la_demande_h_semaines_plus_tard():
     demande = list(range(10, 130))
     table = prevision.table_apprentissage(ventes_un_produit(demande))
-    ligne = table[(table["semaine"] == pd.Timestamp("2024-01-01") + 60 * SEMAINE) & (table["horizon"] == 3)].iloc[0]
+    ligne = table.filter(semaine=dt.date(2024, 1, 1) + 60 * SEMAINE, horizon=3).row(0, named=True)
     assert ligne["cible"] == demande[63] and ligne["demande_0"] == demande[60]
     assert ligne["moyenne_4"] == np.mean(demande[57:61])
 
 
 def test_decoupage_dans_le_temps():
     table = prevision.table_apprentissage(ventes_un_produit(list(range(10, 130))))
-    debut = pd.Timestamp("2024-01-01") + 100 * SEMAINE
+    debut = dt.date(2024, 1, 1) + 100 * SEMAINE
     apprentissage, test = prevision.decouper(table, debut)
     assert apprentissage["semaine_cible"].max() < debut <= test["semaine_cible"].min()
 
 
 def test_mesures():
-    resultat = prevision.mesures(pd.Series([2.0, 4.0, 10.0]), pd.Series([2.0, 2.0, 13.0]))
+    resultat = prevision.mesures(pl.Series([2.0, 4.0, 10.0]), pl.Series([2.0, 2.0, 13.0]))
     assert resultat["mae"] == pytest.approx(5 / 3)
     assert resultat["wape_pourcent"] == pytest.approx(5 / 16 * 100)
     assert resultat["biais_pourcent"] == pytest.approx(1 / 16 * 100)
@@ -185,29 +194,46 @@ def test_une_derniere_livraison_vide_augmente_le_risque():
     assert normale[15] < 0.05 and apres_livraison_vide[15] > 0.85
 
 
-def commandes_un_produit(quantites_recues: list[float]) -> risque_rupture.Donnees:
-    """Une commande de 30 unités par semaine. NaN = jamais reçue."""
-    semaines = pd.date_range("2025-01-06", periods=len(quantites_recues), freq="7D")
-    commandes = pd.DataFrame({
+def commandes_un_produit(quantites_recues: list[float | None]) -> risque_rupture.Donnees:
+    """Une commande de 30 unités par semaine. None = jamais reçue."""
+    semaines = semaines_a_partir_de(dt.date(2025, 1, 6), len(quantites_recues))
+    commandes = pl.DataFrame({
         "numero_commande": [f"P1-{semaine:%Y%m%d}" for semaine in semaines], "code_produit": "P1",
         "code_fournisseur": "F1", "semaine_commande": semaines, "quantite_commandee": 30,
-        "date_reception_prevue": semaines + pd.Timedelta(days=3), "semaine_reception": semaines,
+        "date_reception_prevue": [semaine + dt.timedelta(days=3) for semaine in semaines],
+        "semaine_reception": semaines,
         "quantite_recue": quantites_recues})
-    receptions = commandes.dropna(subset=["quantite_recue"])[["numero_commande", "semaine_reception", "quantite_recue"]]
-    return risque_rupture.Donnees(ventes=pd.DataFrame(), commandes=commandes, receptions=receptions)
+    receptions = commandes.drop_nulls("quantite_recue").select("numero_commande", "semaine_reception", "quantite_recue")
+    return risque_rupture.Donnees(ventes=pl.DataFrame(), commandes=commandes, receptions=receptions)
 
 
 def test_une_reception_a_zero_est_une_commande_perdue():
-    donnees = commandes_un_produit([30, 30, 0, 0, np.nan, 30, 30, 30])
-    fiabilite = risque_rupture.fiabilite_fournisseurs(donnees, pd.Timestamp("2025-12-01"))["F1"]
+    donnees = commandes_un_produit([30, 30, 0, 0, None, 30, 30, 30])
+    fiabilite = risque_rupture.fiabilite_fournisseurs(donnees, dt.date(2025, 12, 1))["F1"]
     # Après une livraison : 1 perte sur 5 commandes. Après une perte : 2 pertes sur 3.
     assert fiabilite["taux_perte_apres_livraison"] == pytest.approx(1 / 5)
     assert fiabilite["taux_perte_apres_perte"] == pytest.approx(2 / 3)
 
 
 def test_derniere_livraison_vide():
-    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([30, 0, np.nan])) == {"P1"}
-    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([0, 30, np.nan])) == set()
+    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([30, 0, None])) == {"P1"}
+    assert risque_rupture.produits_a_derniere_livraison_vide(commandes_un_produit([0, 30, None])) == set()
+
+
+def test_pharmacie_sans_aucune_commande():
+    """Pas de règle de commande connue : le calcul se fait quand même, sans nouvelle commande."""
+    semaines = semaines_a_partir_de(dt.date(2025, 1, 6), 20)
+    ventes = pl.DataFrame({
+        "code_produit": "P1", "semaine": semaines, "numero_semaine": [semaine.isocalendar().week for semaine in semaines],
+        "demande": 7, "stock_fin": 70, "en_cours_fournisseur": 0, "quantite_commandee": 0, "libelle": "Crème",
+        "categorie": "Visage", "marque": "Marque", "code_fournisseur": "F1", "delai_semaines": 1, "conditionnement": 1})
+    aucune_commande = commandes_un_produit([30]).commandes.clear()
+    donnees = risque_rupture.Donnees(ventes=ventes, commandes=aucune_commande, receptions=aucune_commande)
+    resultats, synthese = risque_rupture.calculer_risques(donnees)
+    # 70 unités pour 7 par semaine : le stock tient environ 70 jours, dans les deux scénarios.
+    ligne = resultats.row(0, named=True)
+    assert ligne["couverture_jours"] == 70 and ligne["proba_rupture_15j"] == 0
+    assert synthese["produits_simules"] == 1 and synthese["ruptures_actuelles"] == 0
 
 
 def test_risques_de_la_chaine(requete):

@@ -18,17 +18,17 @@ Vocabulaire :
 """
 from __future__ import annotations
 
-import pandas as pd
+import datetime as dt
 
-SEMAINE = pd.Timedelta(weeks=1)
+import polars as pl
+
+from affichage.tableaux import lire
+
+SEMAINE = dt.timedelta(weeks=1)
 # Hypothèse de la V2 : aucun coût d'écran dans les données. Coût d'une semaine de diffusion d'UN produit
 # sur UN emplacement, en euros. Sert uniquement à la rentabilité = CA additionnel / coût.
 COUT_SEMAINE_DIFFUSION = 100.0
 LIBELLES_TYPES = {"TETE_DE_GONDOLE": "Tête de gondole", "VITRINE": "Vitrine"}
-
-
-def lire(connexion, texte_sql: str, parametres: list | None = None) -> pd.DataFrame:
-    return connexion.execute(texte_sql, parametres or []).df()
 
 
 def pourcentage_ecart(observe: float, reference: float) -> int | None:
@@ -37,28 +37,33 @@ def pourcentage_ecart(observe: float, reference: float) -> int | None:
 
 
 def arrondi(valeur, decimales: int = 1):
-    return None if valeur is None or pd.isna(valeur) else round(float(valeur), decimales)
+    return None if valeur is None else round(float(valeur), decimales)
 
 
 # ---------------------------------------------------------------------------------- période
-def periode(connexion, nombre_semaines: int) -> tuple[pd.Timestamp, pd.Timestamp]:
+def periode(connexion, nombre_semaines: int) -> tuple[dt.date, dt.date]:
     """Les nombre_semaines dernières semaines complètes : (premier lundi, dernier lundi)."""
-    fin = pd.Timestamp(lire(connexion, "SELECT MAX(semaine) AS fin FROM fait_ventes_stock_semaine").fin.iloc[0])
+    fin = lire(connexion, "SELECT MAX(semaine) AS fin FROM fait_ventes_stock_semaine")["fin"][0]
     return fin - (nombre_semaines - 1) * SEMAINE, fin
 
 
-def mois_partiels(debut: pd.Timestamp, fin: pd.Timestamp) -> list[str]:
+def nom_du_mois(jour: dt.date) -> str:
+    """2025-03-17 -> « 2025-03 »."""
+    return jour.strftime("%Y-%m")
+
+
+def mois_partiels(debut: dt.date, fin: dt.date) -> list[str]:
     """Mois de début et de fin coupés par la période (une semaine compte pour le mois de son lundi)."""
     partiels = []
-    if (debut - SEMAINE).to_period("M") == debut.to_period("M"):
-        partiels.append(str(debut.to_period("M")))
-    if (fin + SEMAINE).to_period("M") == fin.to_period("M"):
-        partiels.append(str(fin.to_period("M")))
+    if nom_du_mois(debut - SEMAINE) == nom_du_mois(debut):
+        partiels.append(nom_du_mois(debut))
+    if nom_du_mois(fin + SEMAINE) == nom_du_mois(fin):
+        partiels.append(nom_du_mois(fin))
     return partiels
 
 
 # ---------------------------------------------------------------------------------- choix
-def produits_de_la_pharmacie(connexion, code_pharmacie: str, texte: str | None, nombre: int) -> pd.DataFrame:
+def produits_de_la_pharmacie(connexion, code_pharmacie: str, texte: str | None, nombre: int) -> pl.DataFrame:
     """Produits de l'assortiment, les plus mis en avant d'abord ; filtre facultatif sur le code ou le libellé."""
     return lire(connexion, """
         SELECT produits.code_produit, produits.libelle, produits.categorie, produits.marque,
@@ -75,32 +80,36 @@ def produits_de_la_pharmacie(connexion, code_pharmacie: str, texte: str | None, 
         LIMIT ?""", [code_pharmacie, texte, texte, texte, nombre])
 
 
-def emplacements_de_la_pharmacie(connexion, code_pharmacie: str) -> pd.DataFrame:
-    tableau = lire(connexion, """
+def avec_type_en_francais(tableau: pl.DataFrame) -> pl.DataFrame:
+    """Remplace TETE_DE_GONDOLE par « Tête de gondole », VITRINE par « Vitrine »."""
+    return tableau.with_columns(pl.col("type_emplacement").replace_strict(LIBELLES_TYPES, default=None,
+                                                                          return_dtype=pl.String))
+
+
+def emplacements_de_la_pharmacie(connexion, code_pharmacie: str) -> pl.DataFrame:
+    return avec_type_en_francais(lire(connexion, """
         SELECT emplacements.code_emplacement, emplacements.type_emplacement, emplacements.libelle_emplacement,
                COUNT(diffusions.code_diffusion) AS nombre_diffusions
         FROM dim_emplacement AS emplacements
         LEFT JOIN fait_diffusions AS diffusions ON diffusions.code_emplacement = emplacements.code_emplacement
         WHERE emplacements.code_pharmacie = ?
-        GROUP BY ALL ORDER BY emplacements.code_emplacement""", [code_pharmacie])
-    tableau["type_emplacement"] = tableau["type_emplacement"].map(LIBELLES_TYPES)
-    return tableau
+        GROUP BY ALL ORDER BY emplacements.code_emplacement""", [code_pharmacie]))
 
 
 def produit_existe(connexion, code_pharmacie: str, code_produit: str) -> bool:
     return not lire(connexion, "SELECT 1 FROM dim_assortiment WHERE code_pharmacie = ? AND code_produit = ?",
-                    [code_pharmacie, code_produit]).empty
+                    [code_pharmacie, code_produit]).is_empty()
 
 
 def emplacement_existe(connexion, code_pharmacie: str, code_emplacement: str) -> bool:
     return not lire(connexion, "SELECT 1 FROM dim_emplacement WHERE code_pharmacie = ? AND code_emplacement = ?",
-                    [code_pharmacie, code_emplacement]).empty
+                    [code_pharmacie, code_emplacement]).is_empty()
 
 
 # ---------------------------------------------------------------------------------- semaines
-def semaines_des_produits(connexion, code_pharmacie: str, debut, fin, codes_produits: list[str] | None = None):
+def semaines_des_produits(connexion, code_pharmacie: str, debut, fin, codes_produits: list[str] | None = None) -> pl.DataFrame:
     """Une ligne par produit et par semaine de la période : ventes, rupture, statut et référence."""
-    tableau = lire(connexion, """
+    return lire(connexion, """
         SELECT ventes.code_produit, ventes.semaine, ventes.quantite_vendue, ventes.montant_ttc, ventes.ventes_perdues,
                ventes.est_en_rupture, COALESCE(statuts.statut, 'hors') AS statut,
                statuts.reference_sans_mise_en_avant AS reference
@@ -111,14 +120,12 @@ def semaines_des_produits(connexion, code_pharmacie: str, debut, fin, codes_prod
         WHERE ventes.code_pharmacie = ? AND ventes.semaine BETWEEN ? AND ?
           AND (? IS NULL OR list_contains(?, ventes.code_produit))
         ORDER BY ventes.code_produit, ventes.semaine""",
-                   [code_pharmacie, debut.date(), fin.date(), codes_produits, codes_produits])
-    tableau["semaine"] = pd.to_datetime(tableau["semaine"])
-    return tableau
+                [code_pharmacie, debut, fin, codes_produits, codes_produits])
 
 
-def blocs_de_semaines(semaines) -> list[list[pd.Timestamp]]:
+def blocs_de_semaines(semaines) -> list[list[dt.date]]:
     """Semaines qui se suivent, regroupées : [[s1, s2], [s7]]."""
-    blocs: list[list[pd.Timestamp]] = []
+    blocs: list[list[dt.date]] = []
     for semaine in sorted(semaines):
         if blocs and semaine - blocs[-1][-1] == SEMAINE:
             blocs[-1].append(semaine)
@@ -128,9 +135,9 @@ def blocs_de_semaines(semaines) -> list[list[pd.Timestamp]]:
 
 
 def diffusions_de_la_periode(connexion, code_pharmacie: str, debut, fin, code_produit: str | None = None,
-                             code_emplacement: str | None = None) -> pd.DataFrame:
+                             code_emplacement: str | None = None) -> pl.DataFrame:
     """Diffusions qui commencent dans la période, avec leur emplacement et leur campagne."""
-    tableau = lire(connexion, """
+    return avec_type_en_francais(lire(connexion, """
         SELECT diffusions.code_diffusion, diffusions.code_produit, produits.libelle, diffusions.code_emplacement,
                diffusions.type_emplacement, emplacements.libelle_emplacement, diffusions.code_campagne,
                diffusions.date_debut, diffusions.date_fin, diffusions.nombre_semaines
@@ -140,34 +147,37 @@ def diffusions_de_la_periode(connexion, code_pharmacie: str, debut, fin, code_pr
         WHERE diffusions.code_pharmacie = ? AND diffusions.date_debut BETWEEN ? AND ?
           AND (? IS NULL OR diffusions.code_produit = ?) AND (? IS NULL OR diffusions.code_emplacement = ?)
         ORDER BY diffusions.date_debut, diffusions.code_produit""",
-                   [code_pharmacie, debut.date(), fin.date(), code_produit, code_produit,
-                    code_emplacement, code_emplacement])
-    tableau["date_debut"] = pd.to_datetime(tableau["date_debut"])
-    tableau["date_fin"] = pd.to_datetime(tableau["date_fin"])
-    tableau["type_emplacement"] = tableau["type_emplacement"].map(LIBELLES_TYPES)
-    return tableau
+                                      [code_pharmacie, debut, fin, code_produit, code_produit,
+                                       code_emplacement, code_emplacement]))
 
 
-def chiffres_des_diffusions(diffusions: pd.DataFrame, semaines: pd.DataFrame) -> list[dict]:
+def somme_des_connues(valeurs) -> float:
+    """Somme des valeurs, sans les cases vides."""
+    return float(sum(valeur for valeur in valeurs if valeur is not None))
+
+
+def chiffres_des_diffusions(diffusions: pl.DataFrame, semaines: pl.DataFrame) -> list[dict]:
     """Pour chaque diffusion : ventes de ses semaines (dans la période), référence, écart, rupture."""
-    par_cle = semaines.set_index(["code_produit", "semaine"])
+    par_cle = {(semaine["code_produit"], semaine["semaine"]): semaine for semaine in semaines.iter_rows(named=True)}
     lignes = []
-    for diffusion in diffusions.itertuples():
-        cles = [(diffusion.code_produit, diffusion.date_debut + rang * SEMAINE) for rang in range(diffusion.nombre_semaines)]
-        ses_semaines = par_cle.reindex(cles).dropna(subset=["quantite_vendue"])
-        vendu = float(ses_semaines["quantite_vendue"].sum())
-        reference = float(ses_semaines["reference"].sum())
+    for diffusion in diffusions.iter_rows(named=True):
+        cles = [(diffusion["code_produit"], diffusion["date_debut"] + rang * SEMAINE)
+                for rang in range(diffusion["nombre_semaines"])]
+        ses_semaines = [par_cle[cle] for cle in cles if cle in par_cle]
+        vendu = sum(semaine["quantite_vendue"] for semaine in ses_semaines)
+        reference = somme_des_connues(semaine["reference"] for semaine in ses_semaines)
         lignes.append({
-            "code_diffusion": diffusion.code_diffusion, "code_produit": diffusion.code_produit,
-            "libelle": diffusion.libelle, "code_emplacement": diffusion.code_emplacement,
-            "emplacement": diffusion.libelle_emplacement, "type_emplacement": diffusion.type_emplacement,
-            "campagne": diffusion.code_campagne if isinstance(diffusion.code_campagne, str) else None,
-            "date_debut": diffusion.date_debut.date(), "date_fin": diffusion.date_fin.date(),
-            "nombre_semaines": int(diffusion.nombre_semaines),
-            "quantite_vendue": int(vendu), "montant_ttc": round(float(ses_semaines["montant_ttc"].sum()), 2),
+            "code_diffusion": diffusion["code_diffusion"], "code_produit": diffusion["code_produit"],
+            "libelle": diffusion["libelle"], "code_emplacement": diffusion["code_emplacement"],
+            "emplacement": diffusion["libelle_emplacement"], "type_emplacement": diffusion["type_emplacement"],
+            "campagne": diffusion["code_campagne"],
+            "date_debut": diffusion["date_debut"], "date_fin": diffusion["date_fin"],
+            "nombre_semaines": diffusion["nombre_semaines"],
+            "quantite_vendue": int(vendu),
+            "montant_ttc": round(somme_des_connues(semaine["montant_ttc"] for semaine in ses_semaines), 2),
             "reference": round(reference, 1) if reference > 0 else None,
             "ecart_pourcent": pourcentage_ecart(vendu, reference),
-            "rupture": bool(ses_semaines["est_en_rupture"].astype(bool).any()),
+            "rupture": any(semaine["est_en_rupture"] for semaine in ses_semaines),
         })
     return lignes
 
@@ -185,73 +195,71 @@ def fiche_produit(connexion, code_pharmacie: str, code_produit: str, nombre_sema
         FROM dim_assortiment AS assortiment
         JOIN dim_produit AS produits ON produits.code_produit = assortiment.code_produit
         WHERE assortiment.code_pharmacie = ? AND assortiment.code_produit = ?""",
-                    [code_pharmacie, code_produit]).iloc[0]
+                    [code_pharmacie, code_produit]).row(0, named=True)
     semaines = semaines_des_produits(connexion, code_pharmacie, debut, fin, [code_produit])
     diffusions = diffusions_de_la_periode(connexion, code_pharmacie, debut, fin, code_produit=code_produit)
     liste_diffusions = chiffres_des_diffusions(diffusions, semaines)
 
     # Bandes : blocs de semaines diffusées dans la période, avec leur écart à la référence.
-    diffusees = semaines[semaines["statut"] == "diffusee"].set_index("semaine")
+    diffusees = semaines.filter(pl.col("statut") == "diffusee")
     bandes = []
-    for bloc in blocs_de_semaines(diffusees.index):
-        vendu, reference = diffusees.loc[bloc, "quantite_vendue"].sum(), diffusees.loc[bloc, "reference"].sum()
-        bandes.append({"debut": bloc[0].date(), "fin": bloc[-1].date(),
-                       "ecart_pourcent": pourcentage_ecart(vendu, reference)})
+    for bloc in blocs_de_semaines(diffusees["semaine"]):
+        du_bloc = diffusees.filter(pl.col("semaine").is_between(bloc[0], bloc[-1]))
+        bandes.append({"debut": bloc[0], "fin": bloc[-1],
+                       "ecart_pourcent": pourcentage_ecart(du_bloc["quantite_vendue"].sum(), du_bloc["reference"].sum())})
 
     # Indicateurs (comme la V2 ; sans promo, la V3 n'en a pas).
-    est_diffusee = semaines["statut"].eq("diffusee")
-    est_utilisable = est_diffusee & ~semaines["est_en_rupture"].astype(bool)
-    reference_utilisable = semaines.loc[est_utilisable, "reference"].sum()
-    moyenne_diffusion = semaines.loc[est_diffusee, "quantite_vendue"].mean() if est_diffusee.any() else None
-    moyenne_hors = semaines.loc[semaines["statut"].eq("hors"), "quantite_vendue"].mean()
+    utilisables = diffusees.filter(~pl.col("est_en_rupture"))
+    # Une moyenne sans aucune semaine vaut None.
+    moyenne_diffusion = diffusees["quantite_vendue"].mean()
+    moyenne_hors = semaines.filter(pl.col("statut") == "hors")["quantite_vendue"].mean()
     types = [diffusion["type_emplacement"] for diffusion in liste_diffusions]
     indicateurs = {
         "quantite_vendue": int(semaines["quantite_vendue"].sum()),
-        "montant_ttc": round(float(semaines["montant_ttc"].sum()), 2),
+        "montant_ttc": round(semaines["montant_ttc"].sum(), 2),
         "nombre_diffusions": len(liste_diffusions),
         "nombre_diffusions_tete_de_gondole": types.count("Tête de gondole"),
         "nombre_diffusions_vitrine": types.count("Vitrine"),
-        "nombre_semaines_diffusion": int(est_diffusee.sum()),
-        "montant_pendant_diffusion": round(float(semaines.loc[est_diffusee, "montant_ttc"].sum()), 2),
+        "nombre_semaines_diffusion": len(diffusees),
+        "montant_pendant_diffusion": round(diffusees["montant_ttc"].sum(), 2),
         "moyenne_semaine_diffusion": arrondi(moyenne_diffusion),
         "moyenne_semaine_hors_diffusion": arrondi(moyenne_hors),
         "ecart_brut_pourcent": (pourcentage_ecart(moyenne_diffusion, moyenne_hors)
-                                if moyenne_diffusion is not None and not pd.isna(moyenne_hors) else None),
-        "ecart_reference_pourcent": pourcentage_ecart(semaines.loc[est_utilisable, "quantite_vendue"].sum(),
-                                                      reference_utilisable),
-        "nombre_semaines_diffusion_en_rupture": int((est_diffusee & semaines["est_en_rupture"].astype(bool)).sum()),
-        "nombre_semaines_rupture": int(semaines["est_en_rupture"].astype(bool).sum()),
+                                if moyenne_diffusion is not None and moyenne_hors is not None else None),
+        "ecart_reference_pourcent": pourcentage_ecart(utilisables["quantite_vendue"].sum(), utilisables["reference"].sum()),
+        "nombre_semaines_diffusion_en_rupture": len(diffusees) - len(utilisables),
+        "nombre_semaines_rupture": semaines["est_en_rupture"].sum(),
         "ventes_perdues": int(semaines["ventes_perdues"].sum()),
     }
 
     # Mois par mois : ventes des semaines diffusées et des autres semaines.
-    semaines["mois"] = semaines["semaine"].dt.strftime("%Y-%m")
     partiels = mois_partiels(debut, fin)
     mois = []
-    for nom_mois, groupe in semaines.groupby("mois"):
-        diffuse = groupe["statut"].eq("diffusee")
-        mois.append({"mois": nom_mois, "nombre_semaines": len(groupe), "nombre_semaines_diffusion": int(diffuse.sum()),
+    # Les semaines sont déjà triées : les mois sortent dans l'ordre.
+    for (nom_mois,), groupe in semaines.group_by(pl.col("semaine").dt.strftime("%Y-%m"), maintain_order=True):
+        diffusees_du_mois = groupe.filter(pl.col("statut") == "diffusee")
+        mois.append({"mois": nom_mois, "nombre_semaines": len(groupe), "nombre_semaines_diffusion": len(diffusees_du_mois),
                      "quantite_totale": int(groupe["quantite_vendue"].sum()),
-                     "quantite_avec_diffusion": int(groupe.loc[diffuse, "quantite_vendue"].sum()),
-                     "montant_ttc": round(float(groupe["montant_ttc"].sum()), 2), "partiel": nom_mois in partiels})
+                     "quantite_avec_diffusion": int(diffusees_du_mois["quantite_vendue"].sum()),
+                     "montant_ttc": round(groupe["montant_ttc"].sum(), 2), "partiel": nom_mois in partiels})
 
     return {
-        "code_pharmacie": code_pharmacie, "debut": debut.date(), "fin": fin.date(),
+        "code_pharmacie": code_pharmacie, "debut": debut, "fin": fin,
         "produit": {"code_produit": identite["code_produit"], "libelle": identite["libelle"],
                     "categorie": identite["categorie"], "marque": identite["marque"],
                     "code_fournisseur": identite["code_fournisseur"],
                     "prix_vente_ttc": arrondi(identite["prix_vente_ttc"], 2)},
         "indicateurs": indicateurs,
-        "semaines": [{"semaine": ligne.semaine.date(), "quantite_vendue": int(ligne.quantite_vendue),
-                      "montant_ttc": round(float(ligne.montant_ttc), 2), "statut": ligne.statut,
-                      "reference": arrondi(ligne.reference), "rupture": bool(ligne.est_en_rupture),
-                      "ventes_perdues": int(ligne.ventes_perdues)} for ligne in semaines.itertuples()],
+        "semaines": [{"semaine": ligne["semaine"], "quantite_vendue": int(ligne["quantite_vendue"]),
+                      "montant_ttc": arrondi(ligne["montant_ttc"], 2), "statut": ligne["statut"],
+                      "reference": arrondi(ligne["reference"]), "rupture": ligne["est_en_rupture"],
+                      "ventes_perdues": int(ligne["ventes_perdues"])} for ligne in semaines.iter_rows(named=True)],
         "bandes": bandes, "mois": mois, "diffusions": liste_diffusions,
     }
 
 
 # ---------------------------------------------------------------------------------- emplacements et parc
-def semaines_sur_les_emplacements(connexion, code_pharmacie: str, debut, fin) -> pd.DataFrame:
+def semaines_sur_les_emplacements(connexion, code_pharmacie: str, debut, fin) -> pl.DataFrame:
     """Une ligne par emplacement, produit et semaine diffusée (diffusions qui commencent dans la période).
 
     Chaque ligne porte les ventes du produit cette semaine-là, sa référence, et son rythme hors mise en avant
@@ -294,116 +302,117 @@ def semaines_sur_les_emplacements(connexion, code_pharmacie: str, debut, fin) ->
                    WHERE code_pharmacie = ? GROUP BY code_produit) AS tarifs
                ON tarifs.code_produit = semaines_diffusees.code_produit
         WHERE semaines_diffusees.semaine <= ?""",
-                   [code_pharmacie, debut.date(), fin.date(), code_pharmacie, debut.date(), fin.date(),
-                    code_pharmacie, code_pharmacie, fin.date()])
-    tableau["semaine"] = pd.to_datetime(tableau["semaine"])
-    tableau["est_utilisable"] = ~tableau["est_en_rupture"].astype(bool)
-    return tableau
+                   [code_pharmacie, debut, fin, code_pharmacie, debut, fin, code_pharmacie, code_pharmacie, fin])
+    return tableau.with_columns((~pl.col("est_en_rupture")).alias("est_utilisable"))
 
 
-def indicateurs_emplacement(semaines: pd.DataFrame, nombre_diffusions: int, nombre_semaines_periode: int) -> dict:
-    utilisables = semaines[semaines["est_utilisable"]]
+def indicateurs_emplacement(semaines: pl.DataFrame, nombre_diffusions: int, nombre_semaines_periode: int) -> dict:
+    utilisables = semaines.filter(pl.col("est_utilisable"))
     reference = utilisables["reference"].sum()
     attendu = semaines["moyenne_hors"].sum()
     vendu = semaines["quantite_vendue"].sum()
-    occupees = semaines["semaine"].nunique()
+    occupees = semaines["semaine"].n_unique()
+    produits_par_semaine = semaines.group_by("semaine").len()["len"]
     return {
-        "nombre_produits": int(semaines["code_produit"].nunique()),
+        "nombre_produits": semaines["code_produit"].n_unique(),
         "nombre_diffusions": nombre_diffusions,
-        "nombre_semaines_occupees": int(occupees),
+        "nombre_semaines_occupees": occupees,
         "taux_occupation_pourcent": round(occupees / nombre_semaines_periode * 100),
         "nombre_semaines_produit": len(semaines),
         "quantite_vendue": int(vendu),
-        "montant_ttc": round(float(semaines["montant_ttc"].sum()), 2),
+        "montant_ttc": round(semaines["montant_ttc"].sum(), 2),
         "ecart_brut_pourcent": pourcentage_ecart(vendu, attendu),
         "ecart_reference_pourcent": pourcentage_ecart(utilisables["quantite_vendue"].sum(), reference),
         "gain_estime_unites": int(round(utilisables["quantite_vendue"].sum() - reference)) if reference > 0 else None,
-        "nombre_semaines_rupture": int(semaines["est_en_rupture"].astype(bool).sum()),
+        "nombre_semaines_rupture": semaines["est_en_rupture"].sum(),
         "ventes_perdues": int(semaines["ventes_perdues"].sum()),
-        "produits_maximum_meme_semaine": int(semaines.groupby("semaine").size().max()) if len(semaines) else 0,
+        "produits_maximum_meme_semaine": produits_par_semaine.max() if len(semaines) else 0,
     }
 
 
 def fiche_emplacement(connexion, code_pharmacie: str, code_emplacement: str, nombre_semaines: int) -> dict:
     """Tout ce qu'affiche la fiche emplacement de la V2 : produits passés sur l'emplacement et leurs ventes."""
     debut, fin = periode(connexion, nombre_semaines)
-    emplacement = lire(connexion, "SELECT * FROM dim_emplacement WHERE code_emplacement = ?", [code_emplacement]).iloc[0]
+    emplacement = lire(connexion, "SELECT * FROM dim_emplacement WHERE code_emplacement = ?",
+                       [code_emplacement]).row(0, named=True)
     toutes = semaines_sur_les_emplacements(connexion, code_pharmacie, debut, fin)
-    semaines = toutes[toutes["code_emplacement"] == code_emplacement]
+    semaines = toutes.filter(pl.col("code_emplacement") == code_emplacement)
     diffusions = diffusions_de_la_periode(connexion, code_pharmacie, debut, fin, code_emplacement=code_emplacement)
 
     # Par produit.
+    libelles = dict(diffusions.select("code_produit", "libelle").iter_rows())
     par_produit = []
-    for code_produit, groupe in semaines.groupby("code_produit"):
-        utilisables = groupe[groupe["est_utilisable"]]
+    for (code_produit,), groupe in semaines.sort("code_produit").group_by("code_produit", maintain_order=True):
+        utilisables = groupe.filter(pl.col("est_utilisable"))
         par_produit.append({
             "code_produit": code_produit,
-            "libelle": diffusions.loc[diffusions["code_produit"] == code_produit, "libelle"].iloc[0]
-            if (diffusions["code_produit"] == code_produit).any() else code_produit,
-            "nombre_diffusions": int(groupe["code_diffusion"].nunique()), "nombre_semaines": len(groupe),
+            "libelle": libelles.get(code_produit, code_produit),
+            "nombre_diffusions": groupe["code_diffusion"].n_unique(), "nombre_semaines": len(groupe),
             "quantite_vendue": int(groupe["quantite_vendue"].sum()),
-            "montant_ttc": round(float(groupe["montant_ttc"].sum()), 2),
-            "reference": round(float(groupe["reference"].sum()), 1),
+            "montant_ttc": round(groupe["montant_ttc"].sum(), 2),
+            "reference": round(groupe["reference"].sum(), 1),
             "ecart_reference_pourcent": pourcentage_ecart(utilisables["quantite_vendue"].sum(),
                                                           utilisables["reference"].sum()),
-            "moyenne_hors_diffusion": arrondi(groupe["moyenne_hors"].iloc[0]),
+            "moyenne_hors_diffusion": arrondi(groupe["moyenne_hors"][0]),
             "ecart_brut_pourcent": pourcentage_ecart(groupe["quantite_vendue"].sum(), groupe["moyenne_hors"].sum()),
-            "nombre_semaines_rupture": int(groupe["est_en_rupture"].astype(bool).sum()),
+            "nombre_semaines_rupture": groupe["est_en_rupture"].sum(),
             "ventes_perdues": int(groupe["ventes_perdues"].sum()),
         })
     par_produit.sort(key=lambda ligne: -ligne["quantite_vendue"])
     ordre_produits = {ligne["code_produit"]: rang for rang, ligne in enumerate(par_produit)}
 
     # Semaine par semaine (occupation) : ventes et référence de tous les produits présents.
-    toutes_semaines = pd.date_range(debut, fin, freq="7D")
-    par_semaine = semaines.groupby("semaine").agg(quantite_vendue=("quantite_vendue", "sum"),
-                                                 reference=("reference", "sum"),
-                                                 nombre_produits=("code_produit", "nunique"))
-    par_semaine = par_semaine.reindex(toutes_semaines)
+    presents_par_semaine = {semaine: groupe for (semaine,), groupe in semaines.group_by("semaine")}
+    occupation = []
+    for rang in range(nombre_semaines):
+        semaine = debut + rang * SEMAINE
+        presents = presents_par_semaine.get(semaine)
+        if presents is None:
+            occupation.append({"semaine": semaine, "quantite_vendue": None, "reference": None, "produits": []})
+            continue
+        # Les produits présents cette semaine, dans l'ordre du tableau par produit (couleurs).
+        tries = sorted(presents.iter_rows(named=True), key=lambda produit: ordre_produits[produit["code_produit"]])
+        occupation.append({
+            "semaine": semaine, "quantite_vendue": int(presents["quantite_vendue"].sum()),
+            "reference": arrondi(presents["reference"].sum()),
+            "produits": [{"code_produit": produit["code_produit"], "quantite_vendue": int(produit["quantite_vendue"]),
+                          "rupture": produit["est_en_rupture"]} for produit in tries]})
 
     # Table des diffusions, et « le produit était-il aussi sur un autre emplacement la même semaine ? »
     semaines_produits = semaines_des_produits(connexion, code_pharmacie, debut, fin,
-                                              sorted(diffusions["code_produit"].unique()) or None)
+                                              sorted(set(diffusions["code_produit"])) or None)
     liste_diffusions = chiffres_des_diffusions(diffusions, semaines_produits) if len(diffusions) else []
-    ailleurs = set(zip(toutes.loc[toutes["code_emplacement"] != code_emplacement, "code_produit"],
-                       toutes.loc[toutes["code_emplacement"] != code_emplacement, "semaine"]))
+    ailleurs = set(toutes.filter(pl.col("code_emplacement") != code_emplacement)
+                   .select("code_produit", "semaine").iter_rows())
     for diffusion in liste_diffusions:
-        lundi = pd.Timestamp(diffusion["date_debut"])
-        diffusion["aussi_ailleurs"] = any((diffusion["code_produit"], lundi + rang * SEMAINE) in ailleurs
-                                          for rang in range(diffusion["nombre_semaines"]))
+        diffusion["aussi_ailleurs"] = any(
+            (diffusion["code_produit"], diffusion["date_debut"] + rang * SEMAINE) in ailleurs
+            for rang in range(diffusion["nombre_semaines"]))
 
     return {
-        "code_pharmacie": code_pharmacie, "debut": debut.date(), "fin": fin.date(),
+        "code_pharmacie": code_pharmacie, "debut": debut, "fin": fin,
         "emplacement": {"code_emplacement": code_emplacement, "libelle": emplacement["libelle_emplacement"],
                         "type_emplacement": LIBELLES_TYPES.get(emplacement["type_emplacement"])},
         "indicateurs": indicateurs_emplacement(semaines, len(diffusions), nombre_semaines),
         "par_produit": par_produit,
-        "semaines": [{"semaine": semaine.date(),
-                      "quantite_vendue": None if pd.isna(ligne.quantite_vendue) else int(ligne.quantite_vendue),
-                      "reference": None if pd.isna(ligne.quantite_vendue) else arrondi(ligne.reference),
-                      # Les produits présents cette semaine, dans l'ordre du tableau par produit (couleurs).
-                      "produits": [{"code_produit": produit.code_produit, "quantite_vendue": int(produit.quantite_vendue),
-                                    "rupture": bool(produit.est_en_rupture)}
-                                   for produit in semaines[semaines["semaine"] == semaine]
-                                   .sort_values("code_produit", key=lambda codes: codes.map(ordre_produits))
-                                   .itertuples()]}
-                     for semaine, ligne in zip(par_semaine.index, par_semaine.itertuples())],
+        "semaines": occupation,
         "diffusions": liste_diffusions,
     }
 
 
-def valoriser(semaines: pd.DataFrame) -> pd.DataFrame:
+def valoriser(semaines: pl.DataFrame) -> pl.DataFrame:
     """Des unités aux euros : CA de référence = référence x prix pratiqué cette semaine-là.
 
     Gains (unités et euros) = observé - référence, mis à 0 pour les semaines en rupture.
     """
-    tableau = semaines.copy()
-    prix = (tableau["montant_ttc"] / tableau["quantite_vendue"]).where(tableau["quantite_vendue"] > 0,
-                                                                     tableau["prix_catalogue"])
-    tableau["montant_reference"] = tableau["reference"] * prix
-    tableau["gain_quantite"] = (tableau["quantite_vendue"] - tableau["reference"]).where(tableau["est_utilisable"], 0.0)
-    tableau["gain_montant"] = (tableau["montant_ttc"] - tableau["montant_reference"]).where(tableau["est_utilisable"], 0.0)
-    return tableau
+    est_utilisable = pl.col("est_utilisable")
+    prix = (pl.when(pl.col("quantite_vendue") > 0).then(pl.col("montant_ttc") / pl.col("quantite_vendue"))
+            .otherwise(pl.col("prix_catalogue")))
+    return semaines.with_columns((pl.col("reference") * prix).alias("montant_reference")).with_columns(
+        pl.when(est_utilisable).then(pl.col("quantite_vendue") - pl.col("reference")).otherwise(0.0)
+        .alias("gain_quantite"),
+        pl.when(est_utilisable).then(pl.col("montant_ttc") - pl.col("montant_reference")).otherwise(0.0)
+        .alias("gain_montant"))
 
 
 def performance_parc(connexion, code_pharmacie: str, nombre_semaines: int) -> dict:
@@ -416,26 +425,27 @@ def performance_parc(connexion, code_pharmacie: str, nombre_semaines: int) -> di
     """
     debut, fin = periode(connexion, nombre_semaines)
     emplacements = emplacements_de_la_pharmacie(connexion, code_pharmacie)
-    semaines = valoriser(semaines_sur_les_emplacements(connexion, code_pharmacie, debut, fin))
-    nombre_emplacements = semaines.groupby(["code_produit", "semaine"])["code_emplacement"].transform("size")
-    semaines["gain_montant_part"] = semaines["gain_montant"] / nombre_emplacements
+    nombre_emplacements = pl.len().over("code_produit", "semaine")
+    semaines = valoriser(semaines_sur_les_emplacements(connexion, code_pharmacie, debut, fin)).with_columns(
+        (pl.col("gain_montant") / nombre_emplacements).alias("gain_montant_part"))
     diffusions = diffusions_de_la_periode(connexion, code_pharmacie, debut, fin)
 
     par_emplacement = []
-    for emplacement in emplacements.itertuples():
-        sur_place = semaines[semaines["code_emplacement"] == emplacement.code_emplacement]
-        utilisables = sur_place[sur_place["est_utilisable"]]
+    for emplacement in emplacements.iter_rows(named=True):
+        code_emplacement = emplacement["code_emplacement"]
+        sur_place = semaines.filter(pl.col("code_emplacement") == code_emplacement)
+        utilisables = sur_place.filter(pl.col("est_utilisable"))
         reference = utilisables["reference"].sum()
         cout = len(sur_place) * COUT_SEMAINE_DIFFUSION
-        gain = float(sur_place["gain_montant_part"].sum())
+        gain = sur_place["gain_montant_part"].sum()
         par_emplacement.append({
-            "code_emplacement": emplacement.code_emplacement, "libelle": emplacement.libelle_emplacement,
-            "type_emplacement": emplacement.type_emplacement,
-            "nombre_diffusions": int((diffusions["code_emplacement"] == emplacement.code_emplacement).sum()),
-            "nombre_produits": int(sur_place["code_produit"].nunique()),
+            "code_emplacement": code_emplacement, "libelle": emplacement["libelle_emplacement"],
+            "type_emplacement": emplacement["type_emplacement"],
+            "nombre_diffusions": len(diffusions.filter(pl.col("code_emplacement") == code_emplacement)),
+            "nombre_produits": sur_place["code_produit"].n_unique(),
             "nombre_semaines_produit": len(sur_place),
-            "taux_occupation_pourcent": round(sur_place["semaine"].nunique() / nombre_semaines * 100),
-            "montant_ttc": round(float(sur_place["montant_ttc"].sum()), 2),
+            "taux_occupation_pourcent": round(sur_place["semaine"].n_unique() / nombre_semaines * 100),
+            "montant_ttc": round(sur_place["montant_ttc"].sum(), 2),
             "gain_moyen_pourcent": round((utilisables["quantite_vendue"].sum() / reference - 1) * 100, 1)
             if reference > 0 else None,
             "montant_additionnel": round(gain, 2),
@@ -443,12 +453,12 @@ def performance_parc(connexion, code_pharmacie: str, nombre_semaines: int) -> di
         })
     par_emplacement.sort(key=lambda ligne: -ligne["montant_additionnel"])
 
-    uniques = semaines.drop_duplicates(["code_produit", "semaine"])
-    utilisables = uniques[uniques["est_utilisable"]]
-    montant_observe, montant_reference = float(utilisables["montant_ttc"].sum()), float(utilisables["montant_reference"].sum())
-    quantite_observee, quantite_reference = float(utilisables["quantite_vendue"].sum()), float(utilisables["reference"].sum())
-    par_produit = utilisables.groupby("code_produit")[["quantite_vendue", "reference"]].sum()
-    par_produit = par_produit[par_produit["reference"] > 0]
+    uniques = semaines.unique(["code_produit", "semaine"], keep="first", maintain_order=True)
+    utilisables = uniques.filter(pl.col("est_utilisable"))
+    montant_observe, montant_reference = utilisables["montant_ttc"].sum(), utilisables["montant_reference"].sum()
+    quantite_observee, quantite_reference = utilisables["quantite_vendue"].sum(), utilisables["reference"].sum()
+    par_produit = (utilisables.group_by("code_produit").agg(pl.col("quantite_vendue", "reference").sum())
+                   .filter(pl.col("reference") > 0))
     indicateurs = {
         "montant_avec_mise_en_avant": round(montant_observe, 2), "montant_reference": round(montant_reference, 2),
         "montant_additionnel": round(montant_observe - montant_reference, 2),
@@ -459,30 +469,33 @@ def performance_parc(connexion, code_pharmacie: str, nombre_semaines: int) -> di
         "evolution_quantite_pourcent": round((quantite_observee / quantite_reference - 1) * 100, 1)
         if quantite_reference > 0 else None,
         "nombre_produits": len(par_produit),
-        "nombre_produits_en_hausse": int((par_produit["quantite_vendue"] > par_produit["reference"]).sum()),
+        "nombre_produits_en_hausse": len(par_produit.filter(pl.col("quantite_vendue") > pl.col("reference"))),
         "nombre_diffusions": len(diffusions),
-        "nombre_semaines_rupture_exclues": int((~uniques["est_utilisable"]).sum()),
+        "nombre_semaines_rupture_exclues": len(uniques) - len(utilisables),
         "cout_semaine": COUT_SEMAINE_DIFFUSION,
     }
 
     # Mois par mois : CA additionnel de chaque emplacement (une semaine compte pour le mois de son lundi).
-    liste_mois = [str(mois) for mois in pd.period_range(debut, fin, freq="M")]
-    mensuel = (semaines.assign(mois=semaines["semaine"].dt.strftime("%Y-%m"))
-               .pivot_table(index="mois", columns="code_emplacement", values="gain_montant_part", aggfunc="sum")
-               .reindex(index=liste_mois, columns=list(emplacements["code_emplacement"])).fillna(0.0).round(2))
+    liste_mois = pl.date_range(debut.replace(day=1), fin, interval="1mo", eager=True).dt.strftime("%Y-%m")
+    gains = {(mois, code): gain for mois, code, gain in
+             semaines.group_by(pl.col("semaine").dt.strftime("%Y-%m"), "code_emplacement")
+             .agg(pl.col("gain_montant_part").sum()).iter_rows()}
+    partiels = mois_partiels(debut, fin)
     return {
-        "code_pharmacie": code_pharmacie, "debut": debut.date(), "fin": fin.date(), "indicateurs": indicateurs,
+        "code_pharmacie": code_pharmacie, "debut": debut, "fin": fin, "indicateurs": indicateurs,
         "par_emplacement": par_emplacement,
-        "mensuel": [{"mois": mois, "partiel": mois in mois_partiels(debut, fin),
-                     "par_emplacement": {code: float(valeur) for code, valeur in ligne.items()}}
-                    for mois, ligne in mensuel.iterrows()],
+        # Un mois sans mise en avant sur un emplacement : gain de 0.
+        "mensuel": [{"mois": mois, "partiel": mois in partiels,
+                     "par_emplacement": {code: round(gains.get((mois, code), 0.0), 2)
+                                         for code in emplacements["code_emplacement"]}}
+                    for mois in liste_mois],
     }
 
 
 
 
 # ---------------------------------------------------------------------------------- pharmacies
-def pharmacies(connexion) -> pd.DataFrame:
+def pharmacies(connexion) -> pl.DataFrame:
     """Les pharmacies de la base, la pharmacie test en dernier."""
     return lire(connexion, """
         SELECT code_pharmacie, nom_pharmacie, ville, est_pharmacie_test
@@ -492,29 +505,29 @@ def pharmacies(connexion) -> pd.DataFrame:
 
 def pharmacie_par_defaut(connexion) -> str:
     """La première pharmacie qui n'est pas la pharmacie test."""
-    return str(pharmacies(connexion)["code_pharmacie"].iloc[0])
+    return pharmacies(connexion)["code_pharmacie"][0]
 
 
 def pharmacie_existe(connexion, code_pharmacie: str) -> bool:
-    return not lire(connexion, "SELECT 1 FROM dim_pharmacie WHERE code_pharmacie = ?", [code_pharmacie]).empty
+    return not lire(connexion, "SELECT 1 FROM dim_pharmacie WHERE code_pharmacie = ?", [code_pharmacie]).is_empty()
 
 
 def nom_de_la_pharmacie(connexion, code_pharmacie: str) -> str:
     """« PH0001 · Pharmacie du Centre (Lyon) », affiché en haut des pages."""
     ligne = lire(connexion, "SELECT nom_pharmacie, ville FROM dim_pharmacie WHERE code_pharmacie = ?",
-                 [code_pharmacie]).iloc[0]
+                 [code_pharmacie]).row(0, named=True)
     return f"{code_pharmacie} · {ligne['nom_pharmacie']} ({ligne['ville']})"
 
 
 def noms_des_pharmacies(connexion) -> dict[str, str]:
     """Le nom affiché de toutes les pharmacies, en une seule requête : {code: « PH0001 · Pharmacie… (Lyon) »}."""
-    return {ligne.code_pharmacie: f"{ligne.code_pharmacie} · {ligne.nom_pharmacie} ({ligne.ville})"
-            for ligne in pharmacies(connexion).itertuples()}
+    return {ligne["code_pharmacie"]: f"{ligne['code_pharmacie']} · {ligne['nom_pharmacie']} ({ligne['ville']})"
+            for ligne in pharmacies(connexion).iter_rows(named=True)}
 
 
 def produit_le_plus_mis_en_avant(connexion, code_pharmacie: str) -> str:
     """Le produit de la pharmacie qui a le plus de diffusions (produit par défaut de la page 1)."""
-    return str(produits_de_la_pharmacie(connexion, code_pharmacie, None, 1)["code_produit"].iloc[0])
+    return produits_de_la_pharmacie(connexion, code_pharmacie, None, 1)["code_produit"][0]
 
 
 # ---------------------------------------------------------------------------------- risque de rupture
@@ -544,9 +557,8 @@ def risques_rupture_de_la_pharmacie(connexion, code_pharmacie: str) -> dict:
         FROM analyse_risque_rupture
         WHERE code_pharmacie = ?
         ORDER BY proba_rupture_15j DESC, couverture_jours ASC""", [code_pharmacie])
-    compteurs = {} if synthese.empty else synthese.iloc[0].to_dict()
-    return {"code_pharmacie": code_pharmacie, "compteurs": compteurs,
-            "produits": produits.astype(object).where(produits.notna(), None).to_dict(orient="records")}
+    compteurs = {} if synthese.is_empty() else synthese.row(0, named=True)
+    return {"code_pharmacie": code_pharmacie, "compteurs": compteurs, "produits": produits.to_dicts()}
 
 
 def selection_tuile(produits: list[dict], horizon: int, nombre: int) -> list[dict]:
@@ -578,7 +590,7 @@ def prevision_des_ventes(connexion, code_pharmacie: str, semaines_historique: in
         FROM analyse_prevision_evaluation
         WHERE code_pharmacie = ?
         ORDER BY methode, horizon""", [code_pharmacie])
-    if evaluation.empty:
+    if evaluation.is_empty():
         return {"code_pharmacie": code_pharmacie, "disponible": False}
     categories = lire(connexion, """
         SELECT categorie, mae, wape_pourcent, biais_pourcent
@@ -591,39 +603,41 @@ def prevision_des_ventes(connexion, code_pharmacie: str, semaines_historique: in
         FROM analyse_prevision_ventes
         WHERE code_pharmacie = ?
         ORDER BY code_produit, horizon""", [code_pharmacie])
-    derniere_semaine = pd.Timestamp(previsions["semaine_cible"].min()) - SEMAINE
+    derniere_semaine = previsions["semaine_cible"].min() - SEMAINE
     premiere_semaine = derniere_semaine - (semaines_historique - 1) * SEMAINE
     historique = lire(connexion, """
         SELECT code_produit, semaine, demande, quantite_vendue, stock_fin, en_cours_fournisseur
         FROM fait_ventes_stock_semaine
         WHERE code_pharmacie = ? AND semaine BETWEEN ? AND ?
-        ORDER BY code_produit, semaine""", [code_pharmacie, premiere_semaine.date(), derniere_semaine.date()])
-    historique["semaine"] = pd.to_datetime(historique["semaine"])
+        ORDER BY code_produit, semaine""", [code_pharmacie, premiere_semaine, derniere_semaine])
     identites = lire(connexion, """
         SELECT code_produit, libelle, categorie
         FROM dim_produit
         WHERE code_produit IN (SELECT code_produit FROM analyse_prevision_ventes WHERE code_pharmacie = ?)""",
-                     [code_pharmacie]).set_index("code_produit")
+                     [code_pharmacie])
 
-    semaines_passees = list(pd.date_range(premiere_semaine, derniere_semaine, freq="7D"))
-    demande_passee = (historique.pivot_table(index="code_produit", columns="semaine", values="demande", aggfunc="sum")
-                      .reindex(columns=semaines_passees).fillna(0))
-    situation = historique[historique["semaine"] == derniere_semaine].set_index("code_produit")
+    # Dictionnaires de recherche : bien plus rapides qu'un filtre du tableau pour chaque produit.
+    semaines_passees = [premiere_semaine + rang * SEMAINE for rang in range(semaines_historique)]
+    demande_passee = {(ligne["code_produit"], ligne["semaine"]): ligne["demande"] for ligne in historique.iter_rows(named=True)}
+    situation = {ligne["code_produit"]: ligne
+                 for ligne in historique.filter(pl.col("semaine") == derniere_semaine).iter_rows(named=True)}
+    identite_par_produit = {ligne["code_produit"]: ligne for ligne in identites.iter_rows(named=True)}
 
     produits = []
-    for code_produit, lignes in previsions.groupby("code_produit"):
-        demande_prevue = [arrondi(valeur) for valeur in lignes.sort_values("horizon")["demande_prevue"]]
+    # La requête trie déjà les prévisions par produit puis par horizon.
+    for (code_produit,), lignes in previsions.group_by("code_produit", maintain_order=True):
+        demande_prevue = [arrondi(valeur) for valeur in lignes["demande_prevue"]]
         total_prevu = round(float(sum(demande_prevue)), 1)
-        stock = int(situation.at[code_produit, "stock_fin"]) if code_produit in situation.index else 0
-        en_cours = int(situation.at[code_produit, "en_cours_fournisseur"]) if code_produit in situation.index else 0
+        stock = int(situation[code_produit]["stock_fin"]) if code_produit in situation else 0
+        en_cours = int(situation[code_produit]["en_cours_fournisseur"]) if code_produit in situation else 0
+        identite = identite_par_produit.get(code_produit, {"libelle": code_produit, "categorie": ""})
         produits.append({
             "code_produit": code_produit,
-            "libelle": identites.at[code_produit, "libelle"] if code_produit in identites.index else code_produit,
-            "categorie": identites.at[code_produit, "categorie"] if code_produit in identites.index else "",
-            "demande_derniere_semaine": arrondi(lignes["demande_derniere_semaine"].iloc[0]),
-            "moyenne_4_semaines": arrondi(lignes["moyenne_4_semaines"].iloc[0]),
-            "demande_passee": [int(valeur) for valeur in demande_passee.loc[code_produit]]
-            if code_produit in demande_passee.index else [0] * len(semaines_passees),
+            "libelle": identite["libelle"],
+            "categorie": identite["categorie"],
+            "demande_derniere_semaine": arrondi(lignes["demande_derniere_semaine"][0]),
+            "moyenne_4_semaines": arrondi(lignes["moyenne_4_semaines"][0]),
+            "demande_passee": [int(demande_passee.get((code_produit, semaine), 0)) for semaine in semaines_passees],
             "demande_prevue": demande_prevue,
             "demande_prevue_4_semaines": total_prevu,
             "stock_fin": stock,
@@ -634,12 +648,11 @@ def prevision_des_ventes(connexion, code_pharmacie: str, semaines_historique: in
         })
     produits.sort(key=lambda produit: (-produit["demande_prevue_4_semaines"], produit["code_produit"]))
 
-    semaines_cibles = sorted(pd.to_datetime(previsions["semaine_cible"].unique()))
     return {
         "code_pharmacie": code_pharmacie, "disponible": True,
-        "semaines_passees": [semaine.date() for semaine in semaines_passees],
-        "semaines_prevues": [semaine.date() for semaine in semaines_cibles],
-        "evaluation": evaluation.astype(object).where(evaluation.notna(), None).to_dict(orient="records"),
-        "categories": categories.astype(object).where(categories.notna(), None).to_dict(orient="records"),
+        "semaines_passees": semaines_passees,
+        "semaines_prevues": sorted(set(previsions["semaine_cible"])),
+        "evaluation": evaluation.to_dicts(),
+        "categories": categories.to_dicts(),
         "produits": produits,
     }

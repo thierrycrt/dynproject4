@@ -18,46 +18,44 @@ import sys
 from pathlib import Path
 
 import duckdb
-import pandas as pd
+import polars as pl
 
 CODES_PHARMACIES_TEST = ("PH0000", "PH9999")
 
 
-def evaluer(dossier_source: Path, dossier_entrepot: Path) -> pd.DataFrame:
+def evaluer(dossier_source: Path, dossier_entrepot: Path) -> pl.DataFrame:
     """Une ligne par groupe (pharmacies réelles / pharmacies test × exposition)."""
     chemin_verite = dossier_source / "_verite_terrain" / "effet_reel_diffusions.csv"
     if not chemin_verite.is_file():
         raise SystemExit(f"Vérité terrain absente : {chemin_verite}")
-    verite = pd.read_csv(chemin_verite, sep=";", decimal=",")
+    verite = pl.read_csv(chemin_verite, separator=";", decimal_comma=True, infer_schema_length=None)
     connexion = duckdb.connect()
     try:
         estimations = connexion.read_parquet(
-            str(dossier_entrepot / "analyses" / "analyse_effet_mises_en_avant.parquet")).df()
+            str(dossier_entrepot / "analyses" / "analyse_effet_mises_en_avant.parquet")).pl()
     finally:
         connexion.close()
-    comparaison = estimations.merge(verite, on="code_diffusion", how="inner")
-    comparaison["groupe"] = comparaison.code_pharmacie.map(
-        lambda code: "pharmacies test" if code in CODES_PHARMACIES_TEST else "pharmacies réelles")
+    est_pharmacie_test = pl.col("code_pharmacie").is_in(CODES_PHARMACIES_TEST)
+    comparaison = estimations.join(verite, on="code_diffusion").with_columns(
+        pl.when(est_pharmacie_test).then(pl.lit("pharmacies test")).otherwise(pl.lit("pharmacies réelles")).alias("groupe"))
 
-    lignes = []
-    for (groupe, exposition), diffusions in comparaison.groupby(["groupe", "exposition"]):
-        poids = diffusions.demande_sans_diffusion
-        avec_estimation = diffusions[diffusions.effet_estime.notna()]
-        lignes.append({
-            "groupe": groupe,
-            "exposition": exposition,
-            "nombre_diffusions": len(diffusions),
-            "effet_estime_phase2": round(diffusions.ventes_pendant.sum()
-                                         / diffusions.ventes_attendues_sans_mise_en_avant.sum(), 3),
-            "effet_realise_verite": round(diffusions.quantite_vendue_pendant.sum() / poids.sum(), 3),
-            "effet_nominal_verite": round((poids * diffusions.effet_reel).sum() / poids.sum(), 3),
-            # Pas de corrélation si l'effet réel est le même partout (pharmacies test).
-            "correlation_par_diffusion": round(avec_estimation.effet_estime.corr(avec_estimation.effet_reel), 3)
-            if len(avec_estimation) > 2 and avec_estimation.effet_reel.nunique() > 1 else None,
-        })
-    resultat = pd.DataFrame(lignes)
-    resultat["ecart_relatif_pourcent"] = (100 * (resultat.effet_estime_phase2 / resultat.effet_realise_verite - 1)).round(1)
-    return resultat
+    poids = pl.col("demande_sans_diffusion")
+    a_une_estimation = pl.col("effet_estime").is_not_null()
+    effet_reel_connu = pl.col("effet_reel").filter(a_une_estimation)
+    # Pas de corrélation si l'effet réel est le même partout (pharmacies test).
+    correlation_possible = (a_une_estimation.sum() > 2) & (effet_reel_connu.n_unique() > 1)
+    return comparaison.group_by("groupe", "exposition").agg(
+        pl.len().alias("nombre_diffusions"),
+        (pl.col("ventes_pendant").sum() / pl.col("ventes_attendues_sans_mise_en_avant").sum())
+        .round(3).alias("effet_estime_phase2"),
+        (pl.col("quantite_vendue_pendant").sum() / poids.sum()).round(3).alias("effet_realise_verite"),
+        ((poids * pl.col("effet_reel")).sum() / poids.sum()).round(3).alias("effet_nominal_verite"),
+        pl.when(correlation_possible)
+        .then(pl.corr(pl.col("effet_estime").filter(a_une_estimation), effet_reel_connu).round(3))
+        .alias("correlation_par_diffusion"),
+    ).sort("groupe", "exposition").with_columns(
+        (100 * (pl.col("effet_estime_phase2") / pl.col("effet_realise_verite") - 1)).round(1)
+        .alias("ecart_relatif_pourcent"))
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -66,10 +64,10 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur.add_argument("--entrepot", type=Path, required=True, help="dossier de sortie de la phase 2")
     options = lecteur.parse_args(arguments)
     resultat = evaluer(options.source, options.entrepot)
-    resultat.to_csv(options.entrepot / "evaluation_effet_mises_en_avant.csv", sep=";", decimal=",", index=False,
-                    encoding="utf-8")
-    pd.set_option("display.width", 200)
-    print(resultat.to_string(index=False))
+    resultat.write_csv(options.entrepot / "evaluation_effet_mises_en_avant.csv", separator=";", decimal_comma=True)
+    with pl.Config(tbl_formatting="ASCII_MARKDOWN", tbl_rows=-1, tbl_cols=-1, tbl_width_chars=1000,
+                   tbl_hide_dataframe_shape=True, tbl_hide_column_data_types=True):
+        print(resultat)
     return 0
 
 

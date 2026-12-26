@@ -20,6 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # dossier de la phase 3 (pages_html)
 
+from affichage.tableaux import afficher_en_entier  # noqa: E402
 from pages_html import calculs, rendu  # noqa: E402
 from pages_html.options import (ErreurDeChoix, TABLES_MISES_EN_AVANT, ajouter_options_communes,  # noqa: E402
                                 code_valide, nombre_de_semaines, ouvrir_base, verifier_tables)
@@ -64,7 +65,7 @@ def main(arguments: list[str] | None = None) -> int:
             raise ErreurDeChoix(f"pharmacie inconnue : {code_pharmacie}")
         print(f"Pharmacie : {calculs.nom_de_la_pharmacie(connexion, code_pharmacie)}")
         if options.liste:
-            print(calculs.produits_de_la_pharmacie(connexion, code_pharmacie, None, 20).to_string(index=False))
+            afficher_en_entier(calculs.produits_de_la_pharmacie(connexion, code_pharmacie, None, 20))
             return 0
         codes = options.produits or [options.produit or calculs.produit_le_plus_mis_en_avant(connexion, code_pharmacie)]
         chemins = generer(connexion, code_pharmacie, codes, options.semaines, options.sortie)

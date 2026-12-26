@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # dossier de la phase 3 (pages_html)
 
+from affichage.tableaux import afficher_en_entier  # noqa: E402
 from pages_html import calculs, rendu  # noqa: E402
 from pages_html.options import (ErreurDeChoix, TABLES_MISES_EN_AVANT, ajouter_options_communes,  # noqa: E402
                                 code_valide, nombre_de_semaines, ouvrir_base, verifier_tables)
@@ -64,14 +65,14 @@ def main(arguments: list[str] | None = None) -> int:
         print(f"Pharmacie : {calculs.nom_de_la_pharmacie(connexion, code_pharmacie)}")
         emplacements = calculs.emplacements_de_la_pharmacie(connexion, code_pharmacie)
         if options.liste:
-            print(emplacements.to_string(index=False))
+            afficher_en_entier(emplacements)
             return 0
         if options.tous:
             codes = list(emplacements["code_emplacement"])
         elif options.emplacements or options.emplacement:
             codes = options.emplacements or [options.emplacement]
         else:   # par défaut : l'emplacement qui a le plus de mises en avant
-            codes = [emplacements.sort_values("nombre_diffusions", ascending=False)["code_emplacement"].iloc[0]]
+            codes = [emplacements.sort("nombre_diffusions", descending=True, maintain_order=True)["code_emplacement"][0]]
         chemins = generer(connexion, code_pharmacie, codes, options.semaines, options.sortie)
     except ErreurDeChoix as erreur:
         print(f"Erreur : {erreur}")

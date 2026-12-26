@@ -10,6 +10,7 @@ Toutes les valeurs reçues passent en paramètres SQL (« ? »).
 from __future__ import annotations
 
 import numpy as np
+import polars as pl
 
 # Module de la phase 3. Son dossier est ajouté au chemin Python par api/application.py.
 from pages_html import calculs
@@ -25,7 +26,7 @@ def prevision(connexion, code_pharmacie: str, texte: str | None, nombre: int) ->
     """Erreur de chaque méthode, erreur par catégorie, demande prévue totale et par produit."""
     # Moins de 86 semaines de données : la phase 2 n'a pas pu faire de prévision (tables vides).
     nombre_lignes = lire(connexion, "SELECT COUNT(*) AS nombre FROM analyse_prevision_evaluation "
-                                    "WHERE code_pharmacie = ?", [code_pharmacie]).nombre.iloc[0]
+                                    "WHERE code_pharmacie = ?", [code_pharmacie])["nombre"][0]
     if nombre_lignes == 0:
         return {"code_pharmacie": code_pharmacie, "evaluation": [], "categories": [], "totaux": [], "produits": []}
     evaluation = lire(connexion, """
@@ -51,20 +52,18 @@ def prevision(connexion, code_pharmacie: str, texte: str | None, nombre: int) ->
         WHERE ? IS NULL OR code_produit ILIKE '%' || ? || '%' OR produits.libelle ILIKE '%' || ? || '%'
         ORDER BY demande_prevue_4_semaines DESC, code_produit
         LIMIT ?""", [code_pharmacie, texte, texte, texte, nombre])
-    for colonne in ("debut_test", "fin_test"):
-        evaluation[colonne] = evaluation[colonne].astype(str)
     return {
         "code_pharmacie": code_pharmacie,
-        "evaluation": evaluation.astype(object).where(evaluation.notna(), None).to_dict(orient="records"),
-        "categories": categories.astype(object).where(categories.notna(), None).to_dict(orient="records"),
-        "totaux": [{"semaine_cible": str(ligne.semaine_cible)[:10], "horizon": int(ligne.horizon),
-                    "demande_prevue": round(float(ligne.demande_prevue))} for ligne in totaux.itertuples()],
-        "produits": [{"code_produit": ligne.code_produit, "libelle": ligne.libelle, "categorie": ligne.categorie,
-                      "demande_derniere_semaine": arrondi(ligne.demande_derniere_semaine),
-                      "moyenne_4_semaines": arrondi(ligne.moyenne_4_semaines),
-                      "demande_par_semaine": [arrondi(valeur) for valeur in ligne.demande_par_semaine],
-                      "demande_prevue_4_semaines": arrondi(ligne.demande_prevue_4_semaines)}
-                     for ligne in produits.itertuples()],
+        "evaluation": evaluation.with_columns(pl.col("debut_test", "fin_test").cast(pl.String)).to_dicts(),
+        "categories": categories.to_dicts(),
+        "totaux": [{"semaine_cible": str(ligne["semaine_cible"])[:10], "horizon": ligne["horizon"],
+                    "demande_prevue": round(ligne["demande_prevue"])} for ligne in totaux.iter_rows(named=True)],
+        "produits": [{"code_produit": ligne["code_produit"], "libelle": ligne["libelle"], "categorie": ligne["categorie"],
+                      "demande_derniere_semaine": arrondi(ligne["demande_derniere_semaine"]),
+                      "moyenne_4_semaines": arrondi(ligne["moyenne_4_semaines"]),
+                      "demande_par_semaine": [arrondi(valeur) for valeur in ligne["demande_par_semaine"]],
+                      "demande_prevue_4_semaines": arrondi(ligne["demande_prevue_4_semaines"])}
+                     for ligne in produits.iter_rows(named=True)],
     }
 
 

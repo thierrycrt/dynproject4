@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import duckdb
+import polars as pl
 import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,15 +60,15 @@ def barre_laterale(connexion) -> Filtres:
     pharmacies = requetes.liste_pharmacies(connexion)
     avec_test = st.sidebar.checkbox("Inclure les pharmacies test (PH0000, PH9999)", value=False)
     if not avec_test:
-        pharmacies = pharmacies[~pharmacies.est_pharmacie_test]
-    libelles = {ligne.code_pharmacie: f"{ligne.code_pharmacie} — {ligne.nom_pharmacie} ({ligne.ville})"
-                for ligne in pharmacies.itertuples()}
+        pharmacies = pharmacies.filter(~pl.col("est_pharmacie_test"))
+    libelles = {ligne["code_pharmacie"]: f"{ligne['code_pharmacie']} — {ligne['nom_pharmacie']} ({ligne['ville']})"
+                for ligne in pharmacies.iter_rows(named=True)}
     choisies = st.sidebar.multiselect("Pharmacies", options=list(libelles), format_func=lambda code: libelles[code],
                                       placeholder="Toutes les pharmacies")
     mois = requetes.liste_mois(connexion)
     mois_debut, mois_fin = st.sidebar.select_slider("Période", options=mois, value=(mois[0], mois[-1]))
     informations = requetes.informations_chargement(connexion)
-    st.sidebar.caption(f"Base chargée le {informations.date_chargement.iloc[0]:%d/%m/%Y à %H:%M}.")
+    st.sidebar.caption(f"Base chargée le {informations["date_chargement"][0]:%d/%m/%Y à %H:%M}.")
     return Filtres(pharmacies=tuple(choisies or libelles), mois_debut=mois_debut, mois_fin=mois_fin)
 
 
@@ -116,9 +117,9 @@ def onglet_produits(connexion, filtres: Filtres) -> None:
     code_pharmacie = st.selectbox("Pharmacie", options=list(filtres.pharmacies))
     repartition = requetes.repartition_abc(connexion, code_pharmacie)
     colonnes = st.columns(3)
-    for colonne, classe in zip(colonnes, repartition.itertuples()):
-        colonne.metric(f"Produits {classe.classe_abc}", nombre(classe.nombre_produits),
-                       help=f"CA HT 12 mois : {euros(classe.chiffre_affaires_ht_12_mois)}")
+    for colonne, classe in zip(colonnes, repartition.iter_rows(named=True)):
+        colonne.metric(f"Produits {classe['classe_abc']}", nombre(classe["nombre_produits"]),
+                       help=f"CA HT 12 mois : {euros(classe['chiffre_affaires_ht_12_mois'])}")
     st.subheader("Les 20 meilleurs produits")
     st.dataframe(requetes.meilleurs_produits(connexion, code_pharmacie), hide_index=True, width="stretch")
 
@@ -126,9 +127,10 @@ def onglet_produits(connexion, filtres: Filtres) -> None:
     st.caption("Indice 1 = mois moyen ; 2 = mois deux fois plus fort. Toutes pharmacies réelles confondues.")
     saison = requetes.saisonnalite(connexion)
     st.altair_chart(graphiques.carte_saisonnalite(saison), width="stretch")
-    tableau_saison = saison.pivot(index="categorie", columns="numero_mois", values="indice_saisonnier")
-    tableau_saison.columns = [f"mois {numero_mois}" for numero_mois in tableau_saison.columns]
-    voir_les_donnees(tableau_saison.reset_index())
+    # Une ligne par catégorie, une colonne par mois.
+    tableau_saison = (saison.sort("numero_mois").with_columns(pl.format("mois {}", "numero_mois").alias("nom_colonne"))
+                      .pivot(on="nom_colonne", index="categorie", values="indice_saisonnier").sort("categorie"))
+    voir_les_donnees(tableau_saison)
 
 
 def onglet_tetes_de_gondole(connexion) -> None:
@@ -140,10 +142,11 @@ def onglet_tetes_de_gondole(connexion) -> None:
     colonnes = st.columns(len(par_exposition))
     noms = {"TETE_DE_GONDOLE": "Tête de gondole", "VITRINE_SEULE": "Vitrine seule",
             "VITRINE_ET_TETE_DE_GONDOLE": "Vitrine + tête de gondole"}
-    for colonne, ligne in zip(colonnes, par_exposition.itertuples()):
-        colonne.metric(noms.get(ligne.exposition, ligne.exposition), f"×{ligne.effet_moyen:.2f}".replace(".", ","),
-                       help=f"{nombre(ligne.nombre_diffusions)} diffusions, "
-                            f"{nombre(ligne.ventes_supplementaires)} unités vendues en plus")
+    for colonne, ligne in zip(colonnes, par_exposition.iter_rows(named=True)):
+        colonne.metric(noms.get(ligne["exposition"], ligne["exposition"]),
+                       f"×{ligne['effet_moyen']:.2f}".replace(".", ","),
+                       help=f"{nombre(ligne['nombre_diffusions'])} diffusions, "
+                            f"{nombre(ligne['ventes_supplementaires'])} unités vendues en plus")
     st.subheader("Effet des têtes de gondole par catégorie")
     par_categorie = requetes.effet_tetes_de_gondole_par_categorie(connexion)
     st.altair_chart(graphiques.barres_effet(par_categorie, "categorie"), width="stretch")
@@ -153,9 +156,9 @@ def onglet_tetes_de_gondole(connexion) -> None:
 def onglet_achats_stock(connexion, filtres: Filtres) -> None:
     st.subheader("Unités gratuites obtenues des laboratoires")
     gratuites = requetes.unites_gratuites(connexion)
-    annee = st.selectbox("Année", options=sorted(gratuites.annee.unique(), reverse=True))
-    gratuites_annee = gratuites[gratuites.annee == annee]
-    st.metric("Valeur des unités gratuites HT", euros(gratuites_annee.valeur_unites_gratuites_ht.sum()))
+    annee = st.selectbox("Année", options=sorted(set(gratuites["annee"]), reverse=True))
+    gratuites_annee = gratuites.filter(pl.col("annee") == annee)
+    st.metric("Valeur des unités gratuites HT", euros(gratuites_annee["valeur_unites_gratuites_ht"].sum()))
     st.altair_chart(graphiques.barres_horizontales(gratuites_annee, "valeur_unites_gratuites_ht", "fournisseur",
                                                    "Valeur HT (€)", infos=["taux_gratuite_pourcent"]),
                     width="stretch")
@@ -184,10 +187,10 @@ def onglet_qualite(connexion) -> None:
     st.markdown("Résultat de la **phase 1** : chaque ligne lue est gardée, corrigée, isolée ou mise en quarantaine.")
     par_table = requetes.qualite_par_table(connexion)
     colonnes = st.columns(4)
-    colonnes[0].metric("Lignes lues", nombre(par_table.lignes_lues.sum()))
-    colonnes[1].metric("En quarantaine", nombre(par_table.lignes_rejetees.sum()))
-    colonnes[2].metric("Isolées (retours)", nombre(par_table.lignes_isolees.sum()))
-    colonnes[3].metric("Valeurs corrigées", nombre(par_table.valeurs_corrigees.sum()))
+    colonnes[0].metric("Lignes lues", nombre(par_table["lignes_lues"].sum()))
+    colonnes[1].metric("En quarantaine", nombre(par_table["lignes_rejetees"].sum()))
+    colonnes[2].metric("Isolées (retours)", nombre(par_table["lignes_isolees"].sum()))
+    colonnes[3].metric("Valeurs corrigées", nombre(par_table["valeurs_corrigees"].sum()))
     st.subheader("Par règle")
     st.dataframe(requetes.qualite_par_regle(connexion), hide_index=True, width="stretch")
     st.subheader("Par table")
@@ -198,7 +201,7 @@ def afficher_onglets(connexion) -> None:
     """Les filtres, puis tous les onglets."""
     filtres = barre_laterale(connexion)
     # Date du chargement : sert à vider le cache des analyses quand la base est rechargée.
-    version = str(requetes.informations_chargement(connexion).date_chargement.iloc[0])
+    version = str(requetes.informations_chargement(connexion)["date_chargement"][0])
     onglets = st.tabs(["Vue d'ensemble", "Produits", "Moyenne des ventes produit", "Têtes de gondole", "Ventes TG",
                        "Ventes TG globales", "Achats et stock", "Risque de rupture", "Prévision des ventes",
                        "Qualité des données"])

@@ -18,6 +18,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import polars as pl
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # dossier de la phase 3 (pages_html)
 
 from pages_html import calculs, rendu  # noqa: E402
@@ -59,7 +61,7 @@ def main(arguments: list[str] | None = None) -> int:
         verifier_tables(connexion, TABLES_MISES_EN_AVANT)
         if options.toutes:
             liste = calculs.pharmacies(connexion)
-            codes = list(liste.loc[~liste["est_pharmacie_test"], "code_pharmacie"])
+            codes = list(liste.filter(~pl.col("est_pharmacie_test"))["code_pharmacie"])
         else:
             codes = [options.pharmacie or calculs.pharmacie_par_defaut(connexion)]
         chemins = []

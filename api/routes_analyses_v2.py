@@ -59,13 +59,13 @@ def produits(_utilisateur: Lecteur, connexion: Connexion, pharmacie: CodePharmac
              texte: Annotated[Texte, Query()] = None, nombre: Annotated[int, Query(ge=1, le=100)] = 30):
     verifier_pharmacie(connexion, pharmacie)
     tableau = calculs.produits_de_la_pharmacie(connexion, pharmacie, texte, nombre)
-    return repondre(tableau.to_dict(orient="records"))
+    return repondre(tableau.to_dicts())
 
 
 @routeur.get("/emplacements", summary="Têtes de gondole et vitrines d'une pharmacie")
 def emplacements(_utilisateur: Lecteur, connexion: Connexion, pharmacie: CodePharmacie):
     verifier_pharmacie(connexion, pharmacie)
-    return repondre(calculs.emplacements_de_la_pharmacie(connexion, pharmacie).to_dict(orient="records"))
+    return repondre(calculs.emplacements_de_la_pharmacie(connexion, pharmacie).to_dicts())
 
 
 @routeur.get("/fiche-produit", summary="Fiche produit : ventes par semaine, mises en avant, écart à la référence")

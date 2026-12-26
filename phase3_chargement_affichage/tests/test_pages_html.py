@@ -60,14 +60,14 @@ def test_page_moyenne_ventes_produit(connexion, pharmacie, tmp_path):
     total_base = connexion.execute("""
         SELECT SUM(quantite_vendue) FROM fait_ventes_stock_semaine
         WHERE code_pharmacie = ? AND code_produit = ? AND semaine BETWEEN ? AND ?""",
-                                   [pharmacie, code_produit, fiche["debut"], fiche["fin"]]).fetchone()[0]
+                                   [pharmacie, code_produit, fiche["debut"], fiche["fin"]]).fetchall()[0][0]
     assert fiche["indicateurs"]["quantite_vendue"] == total_base
     assert sum(mois["quantite_totale"] for mois in fiche["mois"]) == total_base
 
 
 def test_page_ventes_tg(connexion, pharmacie, tmp_path):
     emplacements = calculs.emplacements_de_la_pharmacie(connexion, pharmacie)
-    code_emplacement = emplacements.sort_values("nombre_diffusions")["code_emplacement"].iloc[-1]
+    code_emplacement = emplacements.sort("nombre_diffusions")["code_emplacement"][-1]
     [chemin] = page_ventes_tg.generer(connexion, pharmacie, [code_emplacement], 52, tmp_path, afficher=sans_message)
     donnees = donnees_de_la_page(chemin)
     fiche = donnees["fiche"]
@@ -123,7 +123,7 @@ def test_page_prevision_ventes(base_deux_ans, tmp_path):
         == dt.timedelta(weeks=1)
     # Le total de la page = la somme de la table de la phase 2.
     total_base = base_deux_ans.execute("SELECT SUM(demande_prevue) FROM analyse_prevision_ventes WHERE code_pharmacie = ?",
-                                       [pharmacie]).fetchone()[0]
+                                       [pharmacie]).fetchall()[0][0]
     total_page = sum(sum(produit["demande_prevue"]) for produit in prevision["produits"])
     assert total_page == pytest.approx(total_base, abs=1)
     for produit in prevision["produits"]:

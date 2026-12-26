@@ -26,19 +26,24 @@ Les autres semaines sont « hors » mise en avant : elles ne sont pas dans la ta
 """
 from __future__ import annotations
 
-import numpy as np
-import pandas as pd
+import datetime as dt
 
-SEMAINE = pd.Timedelta(weeks=1)
+import polars as pl
+
+from .lecture import lire_tableau
+
+SEMAINE = dt.timedelta(weeks=1)
 SEMAINES_PAR_AN = 52
 SEMAINES_AVANT_REFERENCE = 4      # semaines avant un bloc qui servent à recaler le niveau
 SEMAINES_APRES_DIFFUSION = 4      # semaines « après diffusion » colorées dans la fiche produit
-COLONNES = ["code_pharmacie", "code_produit", "semaine", "statut", "numero_bloc", "reference_sans_mise_en_avant"]
+COLONNES = {"code_pharmacie": pl.String, "code_produit": pl.String, "semaine": pl.Date, "statut": pl.String,
+            "numero_bloc": pl.Int64, "reference_sans_mise_en_avant": pl.Float64}
+CLE_PRODUIT = ["code_pharmacie", "code_produit"]
 
 
-def blocs_consecutifs(semaines) -> list[list[pd.Timestamp]]:
+def blocs_consecutifs(semaines) -> list[list[dt.date]]:
     """Regroupe des semaines en blocs de semaines qui se suivent : [[s1, s2], [s7], ...]."""
-    blocs: list[list[pd.Timestamp]] = []
+    blocs: list[list[dt.date]] = []
     for semaine in sorted(semaines):
         if blocs and semaine - blocs[-1][-1] == SEMAINE:
             blocs[-1].append(semaine)
@@ -47,41 +52,45 @@ def blocs_consecutifs(semaines) -> list[list[pd.Timestamp]]:
     return blocs
 
 
-def reference_du_bloc(demande: pd.Series, bloc: list[pd.Timestamp]) -> list[float]:
-    """Référence (en unités) de chaque semaine d'un bloc. demande : indexée par semaine (lundi)."""
+def demandes_connues(demande: dict[dt.date, float], semaines: list[dt.date]) -> list[float]:
+    """La demande de ces semaines, sans celles qui sont absentes de l'historique."""
+    return [demande[semaine] for semaine in semaines if semaine in demande]
+
+
+def reference_du_bloc(demande: dict[dt.date, float], bloc: list[dt.date]) -> list[float]:
+    """Référence (en unités) de chaque semaine d'un bloc. demande : {semaine (lundi): unités demandées}."""
     un_an = SEMAINES_PAR_AN * SEMAINE
     semaines_avant = [bloc[0] - rang * SEMAINE for rang in range(1, SEMAINES_AVANT_REFERENCE + 1)]
-    somme_avant = demande.reindex(semaines_avant).sum()
-    somme_avant_an_dernier = demande.reindex([semaine - un_an for semaine in semaines_avant]).sum()
+    somme_avant = sum(demandes_connues(demande, semaines_avant))
+    somme_avant_an_dernier = sum(demandes_connues(demande, [semaine - un_an for semaine in semaines_avant]))
     facteur_niveau = somme_avant / somme_avant_an_dernier if somme_avant_an_dernier > 0 else None
 
     references = []
     for semaine in bloc:
-        autour_an_dernier = demande.reindex([semaine - un_an - SEMAINE, semaine - un_an,
-                                             semaine - un_an + SEMAINE]).mean()
-        if facteur_niveau is not None and pd.notna(autour_an_dernier) and autour_an_dernier > 0:
-            references.append(float(autour_an_dernier * facteur_niveau))
+        autour_an_dernier = demandes_connues(demande, [semaine - un_an - SEMAINE, semaine - un_an,
+                                                       semaine - un_an + SEMAINE])
+        moyenne_an_dernier = sum(autour_an_dernier) / len(autour_an_dernier) if autour_an_dernier else 0
+        if facteur_niveau is not None and moyenne_an_dernier > 0:
+            references.append(float(moyenne_an_dernier * facteur_niveau))
         else:
             references.append(float(somme_avant / SEMAINES_AVANT_REFERENCE))
     return references
 
 
-def semaines_mises_en_avant(ventes_semaine: pd.DataFrame, diffusions_semaine: pd.DataFrame) -> pd.DataFrame:
+def semaines_mises_en_avant(ventes_semaine: pl.DataFrame, diffusions_semaine: pl.DataFrame) -> pl.DataFrame:
     """Statut et référence des semaines diffusées et des semaines qui suivent.
 
     ventes_semaine     : code_pharmacie, code_produit, semaine, demande (fait_ventes_stock_semaine)
     diffusions_semaine : code_pharmacie, code_produit, semaine (fait_diffusions_semaine)
     """
     derniere_semaine = ventes_semaine["semaine"].max()
-    diffusees = diffusions_semaine[["code_pharmacie", "code_produit", "semaine"]].drop_duplicates()
-    produits_diffuses = diffusees[["code_pharmacie", "code_produit"]].drop_duplicates()
-    demandes = (ventes_semaine.merge(produits_diffuses, on=["code_pharmacie", "code_produit"])
-                .set_index("semaine").sort_index())
-    demande_par_produit = {cle: groupe["demande"] for cle, groupe in
-                           demandes.groupby(["code_pharmacie", "code_produit"])}
+    diffusees = diffusions_semaine.select(*CLE_PRODUIT, "semaine").unique().sort(*CLE_PRODUIT, "semaine")
+    demandes = ventes_semaine.join(diffusees, on=CLE_PRODUIT, how="semi")
+    demande_par_produit = {cle: dict(zip(groupe["semaine"], groupe["demande"]))
+                           for cle, groupe in demandes.group_by(CLE_PRODUIT)}
 
     lignes = []
-    for (code_pharmacie, code_produit), groupe in diffusees.groupby(["code_pharmacie", "code_produit"]):
+    for (code_pharmacie, code_produit), groupe in diffusees.group_by(CLE_PRODUIT, maintain_order=True):
         demande = demande_par_produit.get((code_pharmacie, code_produit))
         if demande is None:
             continue
@@ -93,11 +102,11 @@ def semaines_mises_en_avant(ventes_semaine: pd.DataFrame, diffusions_semaine: pd
             for rang in range(1, SEMAINES_APRES_DIFFUSION + 1):
                 semaine_apres = bloc[-1] + rang * SEMAINE
                 if semaine_apres not in semaines_diffusees and semaine_apres <= derniere_semaine:
-                    lignes.append((code_pharmacie, code_produit, semaine_apres, "apres", numero_bloc, np.nan))
-    resultat = pd.DataFrame(lignes, columns=COLONNES)
+                    lignes.append((code_pharmacie, code_produit, semaine_apres, "apres", numero_bloc, None))
+    resultat = pl.DataFrame(lignes, schema=COLONNES, orient="row")
     # Une semaine « après » un bloc peut aussi suivre un autre bloc : on la garde une fois.
-    return (resultat.drop_duplicates(["code_pharmacie", "code_produit", "semaine"], keep="first")
-            .sort_values(["code_pharmacie", "code_produit", "semaine"]).reset_index(drop=True))
+    return (resultat.unique([*CLE_PRODUIT, "semaine"], keep="first", maintain_order=True)
+            .sort(*CLE_PRODUIT, "semaine"))
 
 
 # Seuls les produits mis en avant sont lus. La dernière semaine est la même pour tous les produits.
@@ -124,12 +133,10 @@ TABLES_PRODUITES = {
 }
 
 
-def calculer(connexion, code_pharmacie: str) -> dict[str, pd.DataFrame]:
+def calculer(connexion, code_pharmacie: str) -> dict[str, pl.DataFrame]:
     """Semaines mises en avant d'une pharmacie, et leur référence : {nom de table: lignes}."""
-    ventes_semaine = connexion.execute(REQUETE_VENTES, {"code_pharmacie": code_pharmacie}).df()
-    diffusions_semaine = connexion.execute(REQUETE_DIFFUSIONS, {"code_pharmacie": code_pharmacie}).df()
-    if ventes_semaine.empty:
+    ventes_semaine = lire_tableau(connexion, REQUETE_VENTES, {"code_pharmacie": code_pharmacie})
+    diffusions_semaine = lire_tableau(connexion, REQUETE_DIFFUSIONS, {"code_pharmacie": code_pharmacie})
+    if ventes_semaine.is_empty():
         return {}
-    for table in (ventes_semaine, diffusions_semaine):
-        table["semaine"] = pd.to_datetime(table["semaine"])
     return {"analyse_semaines_mises_en_avant": semaines_mises_en_avant(ventes_semaine, diffusions_semaine)}

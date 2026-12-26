@@ -5,19 +5,15 @@ import hashlib
 import json
 import shutil
 
-import pandas as pd
+import polars as pl
 import pytest
 
 import evaluer_controles
-from conftest import DATE_EXTRACTION, lire_propre, sans_message
+from conftest import DATE_EXTRACTION, lire_csv_en_texte, lire_propre, sans_message
 from controle import orchestration
 from controle.orchestration import empreintes_des_fichiers, executer_phase1
 from controle.schemas import TABLES, TABLES_PAR_NOM
 from controle.traitement import lister_fichiers
-
-
-def lire(chemin):
-    return pd.read_csv(chemin, sep=";", dtype=str, keep_default_na=False)
 
 
 # --- Jeu propre : rien ne doit être arrêté ---------------------------------------
@@ -31,7 +27,7 @@ def test_jeu_propre_aucune_alerte(controle_propre):
 
 def test_jeu_propre_toutes_les_lignes_gardees(jeu_propre, controle_propre):
     for table in TABLES:
-        lignes_source = sum(len(lire(fichier)) for fichier in jeu_propre.glob(table.motif_fichiers))
+        lignes_source = sum(len(lire_csv_en_texte(fichier)) for fichier in jeu_propre.glob(table.motif_fichiers))
         lignes_propres = len(lire_propre(controle_propre, table.nom))
         assert lignes_source == lignes_propres, table.nom
 
@@ -44,36 +40,36 @@ def test_donnees_propres_sans_colonnes_de_suivi(controle_propre):
 # --- Jeu avec erreurs : chaque erreur est bien traitée, sans fausse alerte -------
 def test_toutes_les_erreurs_bien_traitees(jeu_avec_erreurs, controle_erreurs):
     par_type, fausses_alertes = evaluer_controles.evaluer(jeu_avec_erreurs, controle_erreurs)
-    mal_traitees = par_type[par_type.bien_traitees != par_type.nombre]
-    assert mal_traitees.empty, mal_traitees.to_string()
-    assert fausses_alertes.empty, fausses_alertes.to_string()
+    mal_traitees = par_type.filter(pl.col("bien_traitees") != pl.col("nombre"))
+    assert mal_traitees.is_empty(), mal_traitees.rows()
+    assert fausses_alertes.is_empty(), fausses_alertes.rows()
 
 
 def test_aucune_ligne_perdue(jeu_avec_erreurs, controle_erreurs):
     """Chaque ligne lue se retrouve dans propre, isoles ou quarantaine."""
     for table in TABLES:
-        lues = sum(len(lire(fichier)) for fichier in jeu_avec_erreurs.glob(table.motif_fichiers))
+        lues = sum(len(lire_csv_en_texte(fichier)) for fichier in jeu_avec_erreurs.glob(table.motif_fichiers))
         ecrites = len(lire_propre(controle_erreurs, table.nom))
         for sous_dossier in ("isoles", "quarantaine"):
             chemin = controle_erreurs / sous_dossier / f"{table.nom}.csv"
-            ecrites += len(lire(chemin)) if chemin.exists() else 0
+            ecrites += len(lire_csv_en_texte(chemin)) if chemin.exists() else 0
         assert lues == ecrites, table.nom
 
 
 def test_quarantaine_explique_chaque_ligne(controle_erreurs):
     for fichier in (controle_erreurs / "quarantaine").glob("*.csv"):
-        quarantaine = lire(fichier)
-        assert (quarantaine.regle != "").all()
-        assert (quarantaine.fichier_source != "").all()
-        assert quarantaine.numero_ligne_source.astype(int).min() >= 2
+        quarantaine = lire_csv_en_texte(fichier)
+        assert (quarantaine["regle"] != "").all()
+        assert (quarantaine["fichier_source"] != "").all()
+        assert quarantaine["numero_ligne_source"].cast(pl.Int64).min() >= 2
 
 
 def test_rapport_et_resumes(controle_erreurs):
     page = (controle_erreurs / "rapport_qualite.html").read_text(encoding="utf-8")
     assert "Rapport qualité" in page and "DOUBLON_EXACT" in page
     assert "<script" not in page
-    resume = lire(controle_erreurs / "resume_par_table.csv")
-    assert set(resume.table) == {table.nom for table in TABLES}
+    resume = lire_csv_en_texte(controle_erreurs / "resume_par_table.csv")
+    assert set(resume["table"]) == {table.nom for table in TABLES}
 
 
 # --- La source n'est jamais modifiée, et la vérité terrain n'est jamais lue -----

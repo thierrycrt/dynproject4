@@ -16,37 +16,45 @@ import argparse
 import sys
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 
 ACTION_DU_STATUT = {"REJETE": "REJETER", "ISOLE": "ISOLER", "CORRIGE": "CORRIGER", "GARDE": "GARDER"}
+COLONNES_COMPAREES = ["fichier_source", "ligne_source", "regle"]
 
 
-def lire_dossier(dossier: Path) -> pd.DataFrame:
+def lire_csv_en_texte(chemin: Path) -> pl.DataFrame:
+    """Lit un CSV sans deviner les types : tout reste en texte, une case vide donne un texte vide."""
+    return pl.read_csv(chemin, separator=";", infer_schema=False).fill_null("")
+
+
+def lire_dossier(dossier: Path) -> pl.DataFrame:
     """Assemble les CSV d'un dossier (quarantaine/ ou isoles/) : fichier source + texte de la ligne + règle."""
-    morceaux = [pd.read_csv(fichier, sep=";", dtype=str, keep_default_na=False,
-                            usecols=["fichier_source", "ligne_source", "regle"])
+    morceaux = [lire_csv_en_texte(fichier).select(COLONNES_COMPAREES)
                 for fichier in sorted(dossier.glob("*.csv"))] if dossier.is_dir() else []
-    return pd.concat(morceaux, ignore_index=True) if morceaux else pd.DataFrame(
-        columns=["fichier_source", "ligne_source", "regle"])
+    return pl.concat(morceaux) if morceaux else pl.DataFrame(schema={nom: pl.String for nom in COLONNES_COMPAREES})
 
 
-def evaluer(dossier_source: Path, dossier_controle: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+def regle_par_ligne(lignes: pl.DataFrame) -> dict[tuple[str, str], str]:
+    """{(fichier source, texte de la ligne): règle}."""
+    return {(fichier, ligne): regle for fichier, ligne, regle in lignes.select(COLONNES_COMPAREES).iter_rows()}
+
+
+def evaluer(dossier_source: Path, dossier_controle: Path) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Renvoie (évaluation par type d'erreur, fausses alertes par règle)."""
     chemin_journal = dossier_source / "_verite_terrain" / "erreurs_injectees.csv"
     if not chemin_journal.is_file():
         raise SystemExit("Pas de journal d'erreurs : ce jeu a été construit sans --erreurs.")
-    journal = pd.read_csv(chemin_journal, sep=";", dtype=str, keep_default_na=False)
+    journal = lire_csv_en_texte(chemin_journal)
 
     quarantaine = lire_dossier(dossier_controle / "quarantaine")
     isolees = lire_dossier(dossier_controle / "isoles")
-    corrections = pd.read_csv(dossier_controle / "corrections.csv", sep=";", dtype=str, keep_default_na=False)
-    regle_rejet = dict(zip(zip(quarantaine.fichier_source, quarantaine.ligne_source), quarantaine.regle))
-    regle_isolement = dict(zip(zip(isolees.fichier_source, isolees.ligne_source), isolees.regle))
-    regle_correction = dict(zip(zip(corrections.fichier_source, corrections.ligne_source), corrections.regle))
+    corrections = lire_csv_en_texte(dossier_controle / "corrections.csv")
+    regle_rejet = regle_par_ligne(quarantaine)
+    regle_isolement = regle_par_ligne(isolees)
+    regle_correction = regle_par_ligne(corrections)
 
     statuts, regles = [], []
-    for erreur in journal.itertuples():
-        cle = (erreur.fichier, erreur.ligne_injectee)
+    for cle in journal.select("fichier", "ligne_injectee").iter_rows():
         if cle in regle_rejet:
             statuts.append("REJETE"); regles.append(regle_rejet[cle])
         elif cle in regle_isolement:
@@ -55,22 +63,35 @@ def evaluer(dossier_source: Path, dossier_controle: Path) -> tuple[pd.DataFrame,
             statuts.append("CORRIGE"); regles.append(regle_correction[cle])
         else:
             statuts.append("GARDE"); regles.append("")
-    journal["traitement_phase1"] = statuts
-    journal["regle_phase1"] = regles
-    journal["bien_traitee"] = journal.traitement_phase1.map(ACTION_DU_STATUT) == journal.action_attendue
+    journal = journal.with_columns(
+        pl.Series("regle_phase1", regles, dtype=pl.String),
+        (pl.Series([ACTION_DU_STATUT[statut] for statut in statuts], dtype=pl.String) == pl.col("action_attendue"))
+        .alias("bien_traitee"))
 
-    par_type = journal.groupby(["famille", "type_erreur", "action_attendue"]).agg(
-        nombre=("code_erreur", "size"), bien_traitees=("bien_traitee", "sum"),
-        regles_phase1=("regle_phase1", lambda regles_vues: " ".join(sorted(set(regles_vues) - {""})))).reset_index()
-    par_type["taux_pourcent"] = (100 * par_type.bien_traitees / par_type.nombre).round(1)
+    types_d_erreur = ["famille", "type_erreur", "action_attendue"]
+    # Les règles vues sont écrites une fois chacune, dans l'ordre alphabétique, séparées par un espace.
+    regles_vues = pl.col("regle_phase1").filter(pl.col("regle_phase1") != "").unique().sort().str.join(" ")
+    par_type = journal.group_by(types_d_erreur).agg(
+        pl.len().cast(pl.Int64).alias("nombre"),
+        pl.col("bien_traitee").sum().cast(pl.Int64).alias("bien_traitees"),
+        regles_vues.alias("regles_phase1"),
+    ).sort(types_d_erreur).with_columns(
+        (100 * pl.col("bien_traitees") / pl.col("nombre")).round(1).alias("taux_pourcent"))
 
     # Fausses alertes : lignes arrêtées ou corrigées qui ne viennent d'aucune erreur injectée.
-    lignes_abimees = set(zip(journal.fichier, journal.ligne_injectee))
-    arretees = pd.concat([quarantaine, isolees, corrections[["fichier_source", "ligne_source", "regle"]]],
-                         ignore_index=True)
-    fausses = arretees[[cle not in lignes_abimees for cle in zip(arretees.fichier_source, arretees.ligne_source)]]
-    fausses_alertes = fausses.groupby("regle").size().rename("nombre").reset_index()
+    lignes_abimees = set(journal.select("fichier", "ligne_injectee").iter_rows())
+    arretees = pl.concat([quarantaine, isolees, corrections.select(COLONNES_COMPAREES)])
+    est_fausse_alerte = [cle not in lignes_abimees for cle in arretees.select("fichier_source", "ligne_source").iter_rows()]
+    fausses = arretees.filter(pl.Series(est_fausse_alerte, dtype=pl.Boolean))
+    fausses_alertes = fausses.group_by("regle").agg(pl.len().alias("nombre")).sort("regle")
     return par_type, fausses_alertes
+
+
+def afficher_en_entier(tableau: pl.DataFrame) -> None:
+    """Affiche toutes les lignes et toutes les colonnes d'un tableau dans le terminal."""
+    with pl.Config(tbl_formatting="ASCII_MARKDOWN", tbl_rows=-1, tbl_cols=-1, tbl_width_chars=1000,
+                   fmt_str_lengths=200, tbl_hide_dataframe_shape=True, tbl_hide_column_data_types=True):
+        print(tableau)
 
 
 def main(arguments: list[str] | None = None) -> int:
@@ -79,14 +100,15 @@ def main(arguments: list[str] | None = None) -> int:
     lecteur.add_argument("--controle", type=Path, required=True, help="dossier de sortie de la phase 1")
     options = lecteur.parse_args(arguments)
     par_type, fausses_alertes = evaluer(options.source, options.controle)
-    par_type.to_csv(options.controle / "evaluation_verite_terrain.csv", sep=";", index=False, encoding="utf-8")
-    pd.set_option("display.width", 160)
-    print(par_type.to_string(index=False))
-    total, bien = int(par_type.nombre.sum()), int(par_type.bien_traitees.sum())
+    # Une case sans règle est écrite vide, sans guillemets.
+    par_type.with_columns(pl.col("regles_phase1").replace("", None)).write_csv(
+        options.controle / "evaluation_verite_terrain.csv", separator=";")
+    afficher_en_entier(par_type)
+    total, bien = par_type["nombre"].sum(), par_type["bien_traitees"].sum()
     print(f"\nErreurs bien traitées : {bien} / {total} ({100 * bien / max(total, 1):.1f} %)")
-    print(f"Fausses alertes : {int(fausses_alertes.nombre.sum()) if len(fausses_alertes) else 0}")
+    print(f"Fausses alertes : {fausses_alertes["nombre"].sum()}")
     if len(fausses_alertes):
-        print(fausses_alertes.to_string(index=False))
+        afficher_en_entier(fausses_alertes)
     return 0
 
 

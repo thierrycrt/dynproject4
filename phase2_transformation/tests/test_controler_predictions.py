@@ -1,32 +1,33 @@
 """Tests du contrôle des prévisions, sur de petits résultats fabriqués à la main."""
 from __future__ import annotations
 
-import duckdb
-import pandas as pd
+import datetime as dt
+
+import polars as pl
 import pytest
 
 import controler_predictions
 
-SEMAINE_A_VENIR = pd.Timestamp("2026-11-30")
+SEMAINE_A_VENIR = dt.date(2026, 11, 30)
 
 
 @pytest.fixture
-def tables_justes() -> dict[str, pd.DataFrame]:
+def tables_justes() -> dict[str, pl.DataFrame]:
     """Des résultats parfaits : chaque test en abîme un seul."""
     return {
-        "analyse_prevision_evaluation": pd.DataFrame({
+        "analyse_prevision_evaluation": pl.DataFrame({
             "code_pharmacie": ["PH0000", "PH9999"], "methode": "modèle", "horizon": "tous", "wape_pourcent": [0.0, 6.0]}),
-        "analyse_prevision_ventes": pd.DataFrame({
+        "analyse_prevision_ventes": pl.DataFrame({
             "code_pharmacie": ["PH0000", "PH9999"], "code_produit": ["PR60001", "PR60039"],
             "semaine_cible": SEMAINE_A_VENIR, "demande_prevue": [6.0, 30.0]}),
-        "analyse_effet_mises_en_avant": pd.DataFrame({
+        "analyse_effet_mises_en_avant": pl.DataFrame({
             "code_pharmacie": "PH9999", "exposition": ["TETE_DE_GONDOLE", "VITRINE_SEULE"],
             "ventes_pendant": [24.0, 90.0], "ventes_attendues_sans_mise_en_avant": [12.0, 60.0]}),
-        "analyse_risque_rupture": pd.DataFrame({
+        "analyse_risque_rupture": pl.DataFrame({
             "code_pharmacie": ["PH0000", "PH9999", "PH9999"], "code_produit": ["PR60001", "PR60039", "PR60021"],
             "proba_rupture_15j": [0.0, 0.9, 0.0], "proba_rupture_30j": [0.1, 1.0, 0.0],
             "proba_rupture_60j": [0.4, 1.0, 0.1]}),
-        "analyse_risque_rupture_synthese": pd.DataFrame({
+        "analyse_risque_rupture_synthese": pl.DataFrame({
             "code_pharmacie": ["PH0000", "PH9999"], "ruptures_actuelles": [0, 1]}),
     }
 
@@ -38,13 +39,12 @@ def lancer(tmp_path, tables_justes):
         source, entrepot = tmp_path / "source", tmp_path / "entrepot"
         (source / "_verite_terrain").mkdir(parents=True)
         (entrepot / "analyses").mkdir(parents=True)
-        pd.DataFrame({"code_pharmacie": ["PH0000", "PH9999", "PH9999"], "code_produit": ["PR60001", "PR60039", "PR60043"],
+        pl.DataFrame({"code_pharmacie": ["PH0000", "PH9999", "PH9999"], "code_produit": ["PR60001", "PR60039", "PR60043"],
                       "effet": ["AUCUN", "COMMANDE_OUBLIEE", "RUPTURE_EN_COURS"], "semaine": "2026-11-30",
-                      "quantite_attendue": [6, 30, 12]}).to_csv(
-            source / controler_predictions.FICHIER_DEMANDE_ATTENDUE, sep=";", index=False)
-        with duckdb.connect() as connexion:
-            for nom_table, table in tables_justes.items():
-                connexion.from_df(table).write_parquet(str(entrepot / "analyses" / f"{nom_table}.parquet"))
+                      "quantite_attendue": [6, 30, 12]}).write_csv(
+            source / controler_predictions.FICHIER_DEMANDE_ATTENDUE, separator=";")
+        for nom_table, table in tables_justes.items():
+            table.write_parquet(entrepot / "analyses" / f"{nom_table}.parquet")
         return controler_predictions.main(["--source", str(source), "--entrepot", str(entrepot)])
     return executer
 
@@ -67,14 +67,14 @@ def test_tout_est_bon(lancer, capsys):
     ("P06", "analyse_risque_rupture_synthese", 1, "ruptures_actuelles", 2),
 ])
 def test_une_seule_erreur_est_trouvee(lancer, tables_justes, capsys, code, nom_table, numero_ligne, colonne, valeur_fausse):
-    tables_justes[nom_table].loc[numero_ligne, colonne] = valeur_fausse
+    tables_justes[nom_table][numero_ligne, colonne] = valeur_fausse
     assert lancer() == 1
     echecs = [ligne for ligne in capsys.readouterr().out.splitlines() if ligne.startswith("ÉCHEC")]
     assert len(echecs) == 1 and code in echecs[0]
 
 
 def test_prevision_absente(lancer, tables_justes):
-    tables_justes["analyse_prevision_evaluation"] = tables_justes["analyse_prevision_evaluation"].iloc[[0]]
+    tables_justes["analyse_prevision_evaluation"] = tables_justes["analyse_prevision_evaluation"].head(1)
     assert lancer() == 1
 
 

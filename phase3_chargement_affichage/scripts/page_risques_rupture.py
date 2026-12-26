@@ -20,10 +20,11 @@ import argparse
 import sys
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # dossier de la phase 3 (pages_html)
 
+from affichage.tableaux import csv_pour_excel, tableau_de_lignes  # noqa: E402
 from pages_html import calculs, rendu  # noqa: E402
 from pages_html.options import (ErreurDeChoix, TABLES_RISQUE_RUPTURE, ajouter_options_communes,  # noqa: E402
                                 ouvrir_base, verifier_tables)
@@ -55,9 +56,8 @@ def generer(connexion, code_pharmacie: str, sortie: Path, nombre_lignes_tuile: i
     chemins = [rendu.page_risques_rupture(risques, nombre_lignes_tuile, calculs.nom_de_la_pharmacie(connexion, code_pharmacie),
                                           sortie / f"risques_rupture_{code_pharmacie}.html")]
     if avec_csv:
-        # Format français pour Excel : séparateur « ; », virgule décimale, BOM UTF-8.
         chemin_csv = sortie / f"risques_rupture_{code_pharmacie}.csv"
-        pd.DataFrame(risques["produits"]).to_csv(chemin_csv, sep=";", decimal=",", index=False, encoding="utf-8-sig")
+        chemin_csv.write_bytes(csv_pour_excel(tableau_de_lignes(risques["produits"])))
         chemins.append(chemin_csv)
     for chemin in chemins:
         afficher(f"Fichier : {chemin}")
@@ -77,7 +77,7 @@ def main(arguments: list[str] | None = None) -> int:
         verifier_tables(connexion, TABLES_RISQUE_RUPTURE)
         if options.toutes:
             liste = calculs.pharmacies(connexion)
-            codes = list(liste.loc[~liste["est_pharmacie_test"], "code_pharmacie"])
+            codes = list(liste.filter(~pl.col("est_pharmacie_test"))["code_pharmacie"])
         else:
             codes = [options.pharmacie or calculs.pharmacie_par_defaut(connexion)]
         pages = []

@@ -10,7 +10,7 @@ import html
 from pathlib import Path
 
 import duckdb
-import pandas as pd
+import polars as pl
 
 from .regles import ISOLE, PROPRE, REJETE
 from .traitement import ControleTable
@@ -39,82 +39,87 @@ EXPLICATION_DES_REGLES = {
 }
 
 
-def compter_par_regle(connexion: duckdb.DuckDBPyConnection, controle: ControleTable) -> pd.DataFrame:
+def compter_par_regle(connexion: duckdb.DuckDBPyConnection, controle: ControleTable) -> pl.DataFrame:
     """Nombre de lignes d'une table, par statut et par règle."""
-    return connexion.execute(f"""
+    return connexion.sql(f"""
         SELECT statut, regle, COUNT(*) AS nombre_lignes
         FROM {controle.vue}
         GROUP BY statut, regle
-        ORDER BY statut, regle""").df()
+        ORDER BY statut, regle""").pl()
+
+
+def nombre_de_lignes_par_statut(comptes: pl.DataFrame) -> dict[str, int]:
+    """{statut: nombre de lignes}, à partir du résultat de compter_par_regle."""
+    return dict(comptes.group_by("statut").agg(pl.col("nombre_lignes").sum()).iter_rows())
 
 
 def resumer(connexion: duckdb.DuckDBPyConnection,
-            comptes_par_table: dict[str, pd.DataFrame]) -> tuple[pd.DataFrame, pd.DataFrame]:
+            comptes_par_table: dict[str, pl.DataFrame]) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Deux tableaux : un résumé par table et un résumé par règle."""
-    corrections = connexion.execute("""
+    corrections = connexion.sql("""
         SELECT nom_table AS "table", 'CORRIGE' AS statut, regle, COUNT(*) AS nombre_lignes
         FROM corrections
-        GROUP BY nom_table, regle""").df()
+        GROUP BY nom_table, regle""").pl()
+    colonnes_regles = ["table", "statut", "regle", "nombre_lignes"]
     lignes_resume = []
-    morceaux_regles = [corrections]
+    morceaux_regles = [corrections.select(colonnes_regles)]
     for nom, comptes in comptes_par_table.items():
-        nombre_par_statut = comptes.groupby("statut").nombre_lignes.sum()
-        nombre_lues = int(nombre_par_statut.sum())
-        nombre_rejetees = int(nombre_par_statut.get(REJETE, 0))
+        nombre_par_statut = nombre_de_lignes_par_statut(comptes)
+        nombre_lues = sum(nombre_par_statut.values())
+        nombre_rejetees = nombre_par_statut.get(REJETE, 0)
         lignes_resume.append({
-            "table": nom, "lignes_lues": nombre_lues, "lignes_propres": int(nombre_par_statut.get(PROPRE, 0)),
-            "lignes_isolees": int(nombre_par_statut.get(ISOLE, 0)), "lignes_rejetees": nombre_rejetees,
-            "valeurs_corrigees": int(corrections.loc[corrections["table"] == nom, "nombre_lignes"].sum()),
+            "table": nom, "lignes_lues": nombre_lues, "lignes_propres": nombre_par_statut.get(PROPRE, 0),
+            "lignes_isolees": nombre_par_statut.get(ISOLE, 0), "lignes_rejetees": nombre_rejetees,
+            "valeurs_corrigees": corrections.filter(pl.col("table") == nom)["nombre_lignes"].sum(),
             "taux_rejet_pourcent": round(100 * nombre_rejetees / max(nombre_lues, 1), 3),
         })
-        morceaux_regles.append(comptes[comptes.statut != PROPRE].assign(table=nom))
-    morceaux_remplis = [morceau for morceau in morceaux_regles if len(morceau)]
-    par_regle = (pd.concat(morceaux_remplis, ignore_index=True) if morceaux_remplis
-                 else pd.DataFrame(columns=["table", "statut", "regle", "nombre_lignes"]))
-    par_regle = par_regle[["table", "statut", "regle", "nombre_lignes"]].sort_values(["statut", "regle", "table"])
-    par_regle["explication"] = par_regle.regle.map(EXPLICATION_DES_REGLES).fillna("")
-    return pd.DataFrame(lignes_resume), par_regle.reset_index(drop=True)
+        lignes_arretees = comptes.filter(pl.col("statut") != PROPRE).with_columns(pl.lit(nom).alias("table"))
+        morceaux_regles.append(lignes_arretees.select(colonnes_regles))
+    par_regle = pl.concat(morceaux_regles).sort(["statut", "regle", "table"]).with_columns(
+        pl.col("regle").replace_strict(EXPLICATION_DES_REGLES, default=None, return_dtype=pl.String)
+        .alias("explication"))
+    return pl.DataFrame(lignes_resume), par_regle
 
 
-def exemples_de_lignes_arretees(connexion: duckdb.DuckDBPyConnection, controle: ControleTable) -> pd.DataFrame:
+def exemples_de_lignes_arretees(connexion: duckdb.DuckDBPyConnection, controle: ControleTable) -> pl.DataFrame:
     """Les 3 premières lignes arrêtées par chaque règle, pour voir concrètement le problème."""
-    return connexion.execute(f"""
+    return connexion.sql(f"""
         SELECT '{controle.table.nom}' AS "table", regle, fichier_source, numero_ligne_source, detail,
                COALESCE(ligne_source, concat_ws(';', {", ".join(controle.colonnes)})) AS ligne_source
         FROM {controle.vue}
         WHERE statut <> '{PROPRE}'
         QUALIFY ROW_NUMBER() OVER (PARTITION BY regle ORDER BY fichier_source, numero_ligne_source) <= 3
-        ORDER BY regle, fichier_source, numero_ligne_source""").df()
+        ORDER BY regle, fichier_source, numero_ligne_source""").pl()
 
 
-def exemples_de_corrections(connexion: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+def exemples_de_corrections(connexion: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     """Les 3 premières corrections de chaque règle."""
-    return connexion.execute("""
+    return connexion.sql("""
         SELECT nom_table AS "table", regle, fichier_source, numero_ligne_source, colonne, valeur_avant, valeur_apres
         FROM corrections
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY regle
             ORDER BY ordre_table, ordre_correction, fichier_source, numero_ligne_source) <= 3
-        ORDER BY ordre_table, ordre_correction, fichier_source, numero_ligne_source""").df()
+        ORDER BY ordre_table, ordre_correction, fichier_source, numero_ligne_source""").pl()
 
 
-def tableau_html(contenu: pd.DataFrame) -> str:
-    """Tableau HTML dont chaque cellule est échappée."""
+def tableau_html(contenu: pl.DataFrame) -> str:
+    """Tableau HTML dont chaque cellule est échappée. Une valeur absente donne une cellule vide."""
     entete = "".join(f"<th>{html.escape(str(colonne))}</th>" for colonne in contenu.columns)
-    corps = "".join("<tr>" + "".join(f"<td>{html.escape(str(valeur))}</td>" for valeur in ligne) + "</tr>"
-                    for ligne in contenu.itertuples(index=False))
+    corps = "".join("<tr>" + "".join(f"<td>{'' if valeur is None else html.escape(str(valeur))}</td>" for valeur in ligne)
+                    + "</tr>" for ligne in contenu.iter_rows())
     return f"<table><thead><tr>{entete}</tr></thead><tbody>{corps}</tbody></table>"
 
 
-def ecrire_rapport_html(connexion: duckdb.DuckDBPyConnection, chemin: Path, par_table: pd.DataFrame,
-                        par_regle: pd.DataFrame, controles: dict[str, ControleTable], date_extraction: dt.date) -> None:
+def ecrire_rapport_html(connexion: duckdb.DuckDBPyConnection, chemin: Path, par_table: pl.DataFrame,
+                        par_regle: pl.DataFrame, controles: dict[str, ControleTable], date_extraction: dt.date) -> None:
     exemples = [exemples_de_lignes_arretees(connexion, controle) for controle in controles.values()]
     exemples = [exemples_table for exemples_table in exemples if len(exemples_table)]
     corrections = exemples_de_corrections(connexion)
-    exemples_html = tableau_html(pd.concat(exemples, ignore_index=True)) if exemples else "<p>Aucune ligne arrêtée.</p>"
+    exemples_html = tableau_html(pl.concat(exemples)) if exemples else "<p>Aucune ligne arrêtée.</p>"
     corrections_html = tableau_html(corrections) if len(corrections) else "<p>Aucune correction.</p>"
-    page = construire_page(date_extraction, int(par_table.lignes_lues.sum()), int(par_table.lignes_rejetees.sum()),
-                           int(par_table.lignes_isolees.sum()), int(par_table.valeurs_corrigees.sum()),
+    page = construire_page(date_extraction, par_table["lignes_lues"].sum(), par_table["lignes_rejetees"].sum(),
+                           par_table["lignes_isolees"].sum(), par_table["valeurs_corrigees"].sum(),
                            tableau_html(par_table), tableau_html(par_regle), exemples_html, corrections_html)
     chemin.write_text(page, encoding="utf-8")
 

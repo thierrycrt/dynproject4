@@ -19,7 +19,6 @@ import webbrowser
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 from markupsafe import Markup
 
@@ -50,7 +49,7 @@ def preparer_pour_json(valeur):
         return {str(cle): preparer_pour_json(element) for cle, element in valeur.items()}
     if isinstance(valeur, (list, tuple)):
         return [preparer_pour_json(element) for element in valeur]
-    if isinstance(valeur, (pd.Timestamp, dt.datetime)):
+    if isinstance(valeur, dt.datetime):
         return valeur.date().isoformat()
     if isinstance(valeur, dt.date):
         return valeur.isoformat()

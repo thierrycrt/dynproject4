@@ -1,3 +1,5 @@
 duckdb>=1.4     # accès limité aux dossiers autorisés
-pandas>=2.1
+polars>=2.0
+pyarrow>=14
 pytest>=8.0
+pandas>=2.1     # tests seulement : ancienne version gardée dans tests/version_v3

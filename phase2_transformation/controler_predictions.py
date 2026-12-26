@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
-import pandas as pd
+import polars as pl
 
 PHARMACIE_FIXE = "PH0000"
 PHARMACIE_VARIABLE = "PH9999"
@@ -54,7 +54,7 @@ class Resultat:
     message: str
 
 
-def lire_analyse(dossier_entrepot: Path, nom_table: str) -> pd.DataFrame:
+def lire_analyse(dossier_entrepot: Path, nom_table: str) -> pl.DataFrame:
     """Lit une table d'analyse de la phase 2, seulement pour les pharmacies test."""
     fichier = dossier_entrepot / "analyses" / f"{nom_table}.parquet"
     if not fichier.is_file():
@@ -62,90 +62,95 @@ def lire_analyse(dossier_entrepot: Path, nom_table: str) -> pd.DataFrame:
     connexion = duckdb.connect()
     try:
         return connexion.read_parquet(str(fichier)).filter(
-            f"code_pharmacie IN ('{PHARMACIE_FIXE}', '{PHARMACIE_VARIABLE}')").df()
+            f"code_pharmacie IN ('{PHARMACIE_FIXE}', '{PHARMACIE_VARIABLE}')").pl()
     finally:
         connexion.close()
 
 
-def lire_demande_attendue(dossier_source: Path) -> pd.DataFrame:
+def lire_demande_attendue(dossier_source: Path) -> pl.DataFrame:
     fichier = dossier_source / FICHIER_DEMANDE_ATTENDUE
     if not fichier.is_file():
         raise SystemExit(f"Vérité terrain absente : {fichier}. Reconstruire le jeu avec la nouvelle phase 0.")
-    return pd.read_csv(fichier, sep=";", decimal=",", parse_dates=["semaine"])
+    return pl.read_csv(fichier, separator=";", decimal_comma=True, try_parse_dates=True, infer_schema_length=None)
 
 
-def controler_semaines_cachees(evaluation: pd.DataFrame) -> list[Resultat]:
+def controler_semaines_cachees(evaluation: pl.DataFrame) -> list[Resultat]:
     """P01 : erreur du modèle sur les semaines qu'il n'a pas vues."""
     resultats = []
     for code_pharmacie, seuil in ERREUR_MAXIMALE_POURCENT.items():
-        lignes = evaluation[(evaluation.code_pharmacie == code_pharmacie) & (evaluation.methode == "modèle")
-                            & (evaluation.horizon == "tous")]
-        if lignes.empty:
+        lignes = evaluation.filter(code_pharmacie=code_pharmacie, methode="modèle", horizon="tous")
+        if lignes.is_empty():
             resultats.append(Resultat("P01", False, f"{code_pharmacie} : aucune prévision (il faut 86 semaines de données)"))
             continue
-        erreur = float(lignes.wape_pourcent.iloc[0])
+        erreur = lignes["wape_pourcent"][0]
         resultats.append(Resultat("P01", erreur <= seuil,
                                   f"{code_pharmacie} : erreur {erreur:.2f} % sur les semaines cachées (maximum {seuil:g} %)"))
     return resultats
 
 
-def controler_semaines_a_venir(previsions: pd.DataFrame, demande_attendue: pd.DataFrame) -> list[Resultat]:
+def controler_semaines_a_venir(previsions: pl.DataFrame, demande_attendue: pl.DataFrame) -> list[Resultat]:
     """P02 : prévision des semaines après la fin des données, comparée à la demande exacte."""
-    previsions = previsions.assign(semaine=pd.to_datetime(previsions.semaine_cible))
-    comparaison = previsions.merge(demande_attendue, on=["code_pharmacie", "code_produit", "semaine"], how="left")
+    comparaison = previsions.with_columns(pl.col("semaine_cible").cast(pl.Date).alias("semaine")).join(
+        demande_attendue, on=["code_pharmacie", "code_produit", "semaine"], how="left")
     resultats = []
     for code_pharmacie, seuil in ERREUR_MAXIMALE_POURCENT.items():
-        lignes = comparaison[comparaison.code_pharmacie == code_pharmacie]
-        if lignes.empty or lignes.quantite_attendue.isna().any():
+        lignes = comparaison.filter(code_pharmacie=code_pharmacie)
+        if lignes.is_empty() or lignes["quantite_attendue"].has_nulls():
             resultats.append(Resultat("P02", False, f"{code_pharmacie} : prévision ou demande attendue absente"))
             continue
-        ecarts = (lignes.demande_prevue - lignes.quantite_attendue).abs()
-        erreur = 100 * ecarts.sum() / lignes.quantite_attendue.sum()
+        ecarts = (lignes["demande_prevue"] - lignes["quantite_attendue"]).abs()
+        erreur = 100 * ecarts.sum() / lignes["quantite_attendue"].sum()
         resultats.append(Resultat("P02", erreur <= seuil,
                                   f"{code_pharmacie} : erreur {erreur:.2f} % sur les semaines à venir (maximum {seuil:g} %)"))
     return resultats
 
 
-def controler_effets(effets: pd.DataFrame) -> list[Resultat]:
+def controler_effets(effets: pl.DataFrame) -> list[Resultat]:
     """P03 : l'effet mesuré des mises en avant est l'effet connu."""
     resultats = []
     for exposition, effet_attendu in EFFETS_ATTENDUS.items():
-        lignes = effets[(effets.code_pharmacie == PHARMACIE_VARIABLE) & (effets.exposition == exposition)]
-        if lignes.empty:
+        lignes = effets.filter(code_pharmacie=PHARMACIE_VARIABLE, exposition=exposition)
+        if lignes.is_empty():
             resultats.append(Resultat("P03", False, f"{exposition} : aucune mise en avant mesurée"))
             continue
-        effet_mesure = lignes.ventes_pendant.sum() / lignes.ventes_attendues_sans_mise_en_avant.sum()
+        effet_mesure = lignes["ventes_pendant"].sum() / lignes["ventes_attendues_sans_mise_en_avant"].sum()
         ecart_pourcent = 100 * abs(effet_mesure / effet_attendu - 1)
         resultats.append(Resultat("P03", ecart_pourcent <= ECART_MAXIMAL_EFFET_POURCENT,
                                   f"{exposition} : effet mesuré ×{effet_mesure:.2f}, attendu ×{effet_attendu:g}"))
     return resultats
 
 
-def controler_ruptures(risques: pd.DataFrame, synthese: pd.DataFrame, demande_attendue: pd.DataFrame) -> list[Resultat]:
+def compter_les_risques(risques: pl.DataFrame, seuil: float) -> int:
+    """Nombre de produits dont la probabilité de rupture atteint le seuil, à 15, 30 ou 60 jours."""
+    probabilites = pl.col("proba_rupture_15j", "proba_rupture_30j", "proba_rupture_60j")
+    return len(risques.filter(pl.any_horizontal(probabilites >= seuil)))
+
+
+def controler_ruptures(risques: pl.DataFrame, synthese: pl.DataFrame, demande_attendue: pl.DataFrame) -> list[Resultat]:
     """P04 à P06 : pas de fausse alerte, et les ruptures connues de PH9999 sont toutes trouvées."""
-    risques_fixes = risques[risques.code_pharmacie == PHARMACIE_FIXE]
-    colonnes_probabilite = ["proba_rupture_15j", "proba_rupture_30j", "proba_rupture_60j"]
-    fausses_alertes = int((risques_fixes[colonnes_probabilite] >= SEUIL_RUPTURE_PROBABLE).any(axis=1).sum())
+    risques_fixes = risques.filter(code_pharmacie=PHARMACIE_FIXE)
+    fausses_alertes = compter_les_risques(risques_fixes, SEUIL_RUPTURE_PROBABLE)
     resultats = [Resultat("P04", len(risques_fixes) > 0 and fausses_alertes == 0,
                           f"{PHARMACIE_FIXE} : {fausses_alertes} fausse(s) rupture(s) probable(s) "
                           f"sur {len(risques_fixes)} produits")]
     codes_rupture_proche = sorted(set(
-        demande_attendue[demande_attendue.effet.isin(EFFETS_RUPTURE_PROCHE)].code_produit))
-    risques_variables = risques[risques.code_pharmacie == PHARMACIE_VARIABLE].set_index("code_produit")
+        demande_attendue.filter(pl.col("effet").is_in(EFFETS_RUPTURE_PROCHE))["code_produit"]))
+    risques_variables = risques.filter(code_pharmacie=PHARMACIE_VARIABLE)
+    probabilites_a_15_jours = dict(risques_variables.select("code_produit", "proba_rupture_15j").iter_rows())
     if not codes_rupture_proche:
         resultats.append(Resultat("P05", False, f"{PHARMACIE_VARIABLE} : aucun produit en risque dans la vérité terrain"))
     for code_produit in codes_rupture_proche:
-        if code_produit not in risques_variables.index:
+        if code_produit not in probabilites_a_15_jours:
             resultats.append(Resultat("P05", False, f"{code_produit} : absent du calcul de risque"))
             continue
-        probabilite = float(risques_variables.proba_rupture_15j[code_produit])
+        probabilite = probabilites_a_15_jours[code_produit]
         resultats.append(Resultat("P05", probabilite >= SEUIL_RUPTURE_PROBABLE,
                                   f"{code_produit} : rupture proche, annoncée à {100 * probabilite:.0f} % "
                                   f"(minimum {100 * SEUIL_RUPTURE_PROBABLE:.0f} %)"))
-    nombre_ruptures_attendu = demande_attendue[demande_attendue.effet.isin(EFFETS_RUPTURE)].code_produit.nunique()
-    nombre_ruptures = int(synthese[synthese.code_pharmacie == PHARMACIE_VARIABLE].ruptures_actuelles.sum())
-    autres_produits = risques_variables.drop(index=codes_rupture_proche, errors="ignore")
-    nombre_en_trop = int((autres_produits[colonnes_probabilite] >= SEUIL_A_SURVEILLER).any(axis=1).sum())
+    nombre_ruptures_attendu = demande_attendue.filter(pl.col("effet").is_in(EFFETS_RUPTURE))["code_produit"].n_unique()
+    nombre_ruptures = synthese.filter(code_pharmacie=PHARMACIE_VARIABLE)["ruptures_actuelles"].sum()
+    autres_produits = risques_variables.filter(~pl.col("code_produit").is_in(codes_rupture_proche))
+    nombre_en_trop = compter_les_risques(autres_produits, SEUIL_A_SURVEILLER)
     resultats.append(Resultat("P06", nombre_ruptures == nombre_ruptures_attendu and nombre_en_trop == 0,
                               f"{PHARMACIE_VARIABLE} : {nombre_ruptures} produits en rupture (attendu "
                               f"{nombre_ruptures_attendu}), {nombre_en_trop} autre(s) produit(s) annoncé(s) en risque"))

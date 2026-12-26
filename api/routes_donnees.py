@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Annotated
 
 import duckdb
+import polars as pl
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import StringConstraints
 
@@ -104,7 +105,7 @@ def classement_abc(_utilisateur: Lecteur, connexion: Connexion,
 def saisonnalite(_utilisateur: Lecteur, connexion: Connexion, categorie: Categorie | None = None):
     tableau = requetes_tableau.saisonnalite(connexion)
     if categorie:
-        tableau = tableau[tableau.categorie == categorie]
+        tableau = tableau.filter(pl.col("categorie") == categorie)
     return en_dictionnaires(tableau)
 
 
@@ -122,7 +123,7 @@ def unites_gratuites(_utilisateur: Lecteur, connexion: Connexion,
                      annee: Annotated[int | None, Query(ge=2000, le=2100)] = None):
     tableau = requetes_tableau.unites_gratuites(connexion)
     if annee is not None:
-        tableau = tableau[tableau.annee == annee]
+        tableau = tableau.filter(pl.col("annee") == annee)
     return en_dictionnaires(tableau)
 
 

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import duckdb
-import pandas as pd
+import polars as pl
 import pytest
 
 DOSSIER_PHASE1 = Path(__file__).resolve().parents[1]
@@ -25,13 +25,18 @@ def sans_message(message: str) -> None:
     """Remplace print pendant les tests."""
 
 
-def lire_propre(dossier_controle: Path, nom_table: str) -> pd.DataFrame:
+def lire_csv_en_texte(chemin: Path) -> pl.DataFrame:
+    """Un CSV dont toutes les valeurs restent en texte ; une case vide donne un texte vide."""
+    return pl.read_csv(chemin, separator=";", infer_schema=False).fill_null("")
+
+
+def lire_propre(dossier_controle: Path, nom_table: str) -> pl.DataFrame:
     """Lignes propres d'une table : un fichier Parquet par fichier source, lus dans l'ordre de leur nom."""
     connexion = duckdb.connect()
     fichiers = sorted((dossier_controle / "propre" / nom_table).glob("*.parquet"))
-    morceaux = [connexion.read_parquet(str(fichier)).df() for fichier in fichiers]
+    morceaux = [connexion.read_parquet(str(fichier)).pl() for fichier in fichiers]
     connexion.close()
-    return pd.concat(morceaux, ignore_index=True)
+    return pl.concat(morceaux)
 
 
 @pytest.fixture(scope="session")

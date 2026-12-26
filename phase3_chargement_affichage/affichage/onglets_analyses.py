@@ -11,33 +11,38 @@ Chaque onglet choisit sa pharmacie parmi celles du filtre de la barre latérale.
 """
 from __future__ import annotations
 
-import pandas as pd
+import datetime as dt
+
+import polars as pl
 import streamlit as st
 
 from affichage import graphiques, tuile
+from affichage.tableaux import csv_pour_excel, tableau_de_lignes
 from pages_html import calculs
 from pages_html.options import (TABLES_MISES_EN_AVANT, TABLES_PREVISION, TABLES_RISQUE_RUPTURE, ErreurDeChoix,
                                 verifier_tables)
 
 PERIODES_PARC = {"3 derniers mois": 13, "6 derniers mois": 26, "12 derniers mois": 52, "24 derniers mois": 104}
 DUREES_FICHES = {"26 semaines": 26, "52 semaines": 52, "104 semaines": 104}
+# Un tiret à la place d'une campagne absente.
+CAMPAGNE_OU_TIRET = pl.col("campagne").cast(pl.String).fill_null("—")
 
 
 # ---------------------------------------------------------------------------------- formats
 def nombre(valeur, decimales: int = 0) -> str:
     """1234.5 -> « 1 234 » ; None -> « — »."""
-    if valeur is None or pd.isna(valeur):
+    if valeur is None:
         return "—"
     return f"{valeur:,.{decimales}f}".replace(",", " ").replace(".", ",")
 
 
 def euros(valeur) -> str:
-    return "—" if valeur is None or pd.isna(valeur) else f"{nombre(valeur)} €"
+    return "—" if valeur is None else f"{nombre(valeur)} €"
 
 
 def ecart(pourcent, decimales: int = 0) -> str:
     """12 -> « +12 % » ; -5 -> « −5 % »."""
-    if pourcent is None or pd.isna(pourcent):
+    if pourcent is None:
         return "—"
     return ("+" if pourcent >= 0 else "−") + nombre(abs(pourcent), decimales) + " %"
 
@@ -105,8 +110,9 @@ def onglet_moyenne_ventes_produit(connexion, codes_pharmacies: tuple[str, ...], 
     gauche, milieu, droite = st.columns([2, 3, 1])
     code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "produit_pharmacie", gauche)
     produits = calculs.produits_de_la_pharmacie(connexion, code_pharmacie, None, 2000)
-    libelles = {ligne.code_produit: f"{ligne.code_produit} · {ligne.libelle} ({ligne.nombre_diffusions} mises en avant)"
-                for ligne in produits.itertuples()}
+    libelles = {ligne["code_produit"]: f"{ligne['code_produit']} · {ligne['libelle']} "
+                                       f"({ligne['nombre_diffusions']} mises en avant)"
+                for ligne in produits.iter_rows(named=True)}
     code_produit = milieu.selectbox("Produit (le plus mis en avant d'abord)", options=list(libelles),
                                     format_func=lambda code: libelles.get(code, code), key="produit_code")
     nombre_semaines = DUREES_FICHES[droite.selectbox("Période", options=list(DUREES_FICHES), index=1, key="produit_duree")]
@@ -136,23 +142,24 @@ def onglet_moyenne_ventes_produit(connexion, codes_pharmacies: tuple[str, ...], 
     st.subheader("Ventes hebdomadaires et périodes de mise en avant")
     st.caption("Bandes orange : passages en tête de gondole ou en vitrine, avec l'écart à la référence. "
                "Tirets : référence sans mise en avant.")
-    st.altair_chart(graphiques.ventes_par_semaine(pd.DataFrame(fiche["semaines"]), pd.DataFrame(fiche["bandes"])),
+    st.altair_chart(graphiques.ventes_par_semaine(tableau_de_lignes(fiche["semaines"]),
+                                                  tableau_de_lignes(fiche["bandes"])),
                     width="stretch")
     gauche, droite = st.columns([5, 6])
     with gauche:
         st.subheader("Ventes mensuelles")
-        st.altair_chart(graphiques.ventes_par_mois_avec_et_sans(pd.DataFrame(fiche["mois"])), width="stretch")
+        st.altair_chart(graphiques.ventes_par_mois_avec_et_sans(tableau_de_lignes(fiche["mois"])), width="stretch")
         if any(mois["partiel"] for mois in fiche["mois"]):
             st.caption("\\* mois incomplet : la période commence ou se termine en cours de mois.")
     with droite:
         st.subheader("Mises en avant de la période")
-        diffusions = pd.DataFrame(fiche["diffusions"])
-        if diffusions.empty:
+        diffusions = tableau_de_lignes(fiche["diffusions"])
+        if diffusions.is_empty():
             st.info("Aucune mise en avant sur la période.")
         else:
-            diffusions["campagne"] = diffusions.campagne.fillna("—")
-            st.dataframe(diffusions[["date_debut", "date_fin", "nombre_semaines", "emplacement", "campagne",
-                                     "quantite_vendue", "reference", "ecart_pourcent", "rupture"]],
+            st.dataframe(diffusions.with_columns(CAMPAGNE_OU_TIRET).select(
+                             "date_debut", "date_fin", "nombre_semaines", "emplacement", "campagne",
+                             "quantite_vendue", "reference", "ecart_pourcent", "rupture"),
                          hide_index=True, width="stretch", column_config={
                              "date_debut": st.column_config.DateColumn("Début", format="DD/MM/YY"),
                              "date_fin": st.column_config.DateColumn("Fin", format="DD/MM/YY"),
@@ -165,7 +172,7 @@ def onglet_moyenne_ventes_produit(connexion, codes_pharmacies: tuple[str, ...], 
     points = []
     if chiffres["nombre_diffusions"] == 0:
         points.append("Aucune mise en avant sur la période : impossible d'en mesurer l'effet.")
-    if not diffusions.empty and diffusions.date_debut.duplicated().any():
+    if not diffusions.is_empty() and diffusions["date_debut"].is_duplicated().any():
         points.append("**Mises en avant simultanées** : le produit est sur deux emplacements la même semaine. "
                       "L'effet propre de chaque emplacement ne peut pas être isolé.")
     if chiffres["nombre_semaines_diffusion_en_rupture"]:
@@ -187,17 +194,18 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
     gauche, milieu, droite = st.columns([2, 3, 1])
     code_pharmacie = choisir_pharmacie(connexion, codes_pharmacies, version, "tg_pharmacie", gauche)
     emplacements = calculs.emplacements_de_la_pharmacie(connexion, code_pharmacie)
-    libelles = {ligne.code_emplacement: f"{ligne.code_emplacement} · {ligne.libelle_emplacement} "
-                                        f"({ligne.nombre_diffusions} mises en avant)" for ligne in emplacements.itertuples()}
+    libelles = {ligne["code_emplacement"]: f"{ligne['code_emplacement']} · {ligne['libelle_emplacement']} "
+                                           f"({ligne['nombre_diffusions']} mises en avant)"
+                for ligne in emplacements.iter_rows(named=True)}
     code_emplacement = milieu.selectbox("Emplacement", options=list(libelles), key="tg_code",
                                         format_func=lambda code: libelles.get(code, code))
     nombre_semaines = DUREES_FICHES[droite.selectbox("Période", options=list(DUREES_FICHES), index=1, key="tg_duree")]
     fiche = fiche_emplacement(connexion, version, code_pharmacie, code_emplacement, nombre_semaines)
     chiffres = fiche["indicateurs"]
-    par_produit = pd.DataFrame(fiche["par_produit"])
+    par_produit = tableau_de_lignes(fiche["par_produit"])
     # Couleur d'un produit : son rang (le plus vendu d'abord) ; au-delà de 8 produits, gris.
     couleurs = {code: graphiques.PALETTE[rang] if rang < len(graphiques.PALETTE) else graphiques.COULEUR_AUTRES
-                for rang, code in enumerate(par_produit.get("code_produit", []))}
+                for rang, code in enumerate(produit["code_produit"] for produit in fiche["par_produit"])}
 
     colonnes = st.columns(6)
     colonnes[0].metric("Produits mis en avant", nombre(chiffres["nombre_produits"]),
@@ -213,7 +221,7 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
     colonnes[5].metric("Ruptures pendant la mise en avant", nombre(chiffres["nombre_semaines_rupture"]),
                        help=f"semaines-produits · {nombre(chiffres['ventes_perdues'])} ventes perdues")
 
-    if par_produit.empty:
+    if par_produit.is_empty():
         st.info("Aucun produit mis en avant sur cet emplacement pendant la période.")
         return
     st.subheader("Ventes par produit sur l'emplacement")
@@ -231,19 +239,19 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
     st.subheader("Occupation semaine par semaine")
     st.caption("Unités vendues par les produits présents sur l'emplacement ; tirets : référence sans mise en avant. "
                "Les 8 produits les plus vendus ont leur couleur, les autres sont en gris.")
-    noms = dict(zip(par_produit.code_produit, par_produit.libelle))
-    lignes = pd.DataFrame([{"semaine": semaine["semaine"], "code_produit": present["code_produit"],
-                            "libelle": noms.get(present["code_produit"], present["code_produit"]),
-                            "quantite_vendue": present["quantite_vendue"], "rupture": "oui" if present["rupture"] else "non"}
-                           for semaine in fiche["semaines"] for present in semaine["produits"]])
-    references = pd.DataFrame([{"semaine": semaine["semaine"], "reference": semaine["reference"]} for semaine in fiche["semaines"]])
+    noms = dict(par_produit.select("code_produit", "libelle").iter_rows())
+    lignes = tableau_de_lignes([{"semaine": semaine["semaine"], "code_produit": present["code_produit"],
+                                 "libelle": noms.get(present["code_produit"], present["code_produit"]),
+                                 "quantite_vendue": present["quantite_vendue"], "rupture": "oui" if present["rupture"] else "non"}
+                                for semaine in fiche["semaines"] for present in semaine["produits"]])
+    references = tableau_de_lignes([{"semaine": semaine["semaine"], "reference": semaine["reference"]}
+                                    for semaine in fiche["semaines"]])
     st.altair_chart(graphiques.occupation_par_semaine(lignes, references, couleurs), width="stretch")
 
     st.subheader("Mises en avant de la période")
-    diffusions = pd.DataFrame(fiche["diffusions"])
-    diffusions["campagne"] = diffusions.campagne.fillna("—")
-    st.dataframe(diffusions[["date_debut", "date_fin", "nombre_semaines", "code_produit", "libelle", "campagne",
-                             "quantite_vendue", "reference", "ecart_pourcent", "rupture", "aussi_ailleurs"]],
+    diffusions = tableau_de_lignes(fiche["diffusions"]).with_columns(CAMPAGNE_OU_TIRET)
+    st.dataframe(diffusions.select("date_debut", "date_fin", "nombre_semaines", "code_produit", "libelle", "campagne",
+                                   "quantite_vendue", "reference", "ecart_pourcent", "rupture", "aussi_ailleurs"),
                  hide_index=True, width="stretch", column_config={
                      "date_debut": st.column_config.DateColumn("Début", format="DD/MM/YY"),
                      "date_fin": st.column_config.DateColumn("Fin", format="DD/MM/YY"),
@@ -254,8 +262,8 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
 
     st.subheader("Points d'attention")
     points = []
-    if diffusions.aussi_ailleurs.any():
-        points.append(f"**Mises en avant simultanées** : {int(diffusions.aussi_ailleurs.sum())} mise(s) en avant la même semaine "
+    if diffusions["aussi_ailleurs"].any():
+        points.append(f"**Mises en avant simultanées** : {diffusions["aussi_ailleurs"].sum()} mise(s) en avant la même semaine "
                       "qu'une mise en avant du même produit sur un autre emplacement. L'effet propre de cet emplacement ne peut pas être isolé.")
     if chiffres["produits_maximum_meme_semaine"] > 1:
         points.append(f"**Emplacement partagé** : jusqu'à {chiffres['produits_maximum_meme_semaine']} produits la même semaine. "
@@ -263,10 +271,10 @@ def onglet_ventes_tg(connexion, codes_pharmacies: tuple[str, ...], version: str)
     if chiffres["nombre_semaines_rupture"]:
         points.append(f"**Ruptures** : {chiffres['nombre_semaines_rupture']} semaine(s)-produit(s) en rupture pendant une mise en avant, "
                       "exclues de l'écart corrigé. Vérifier le stock avant de programmer l'emplacement.")
-    contraires = par_produit.dropna(subset=["ecart_brut_pourcent", "ecart_reference_pourcent"])
-    contraires = contraires[(contraires.ecart_brut_pourcent >= 0) != (contraires.ecart_reference_pourcent >= 0)]
-    if not contraires.empty:
-        points.append(f"**Saisonnalité** : pour {', '.join(contraires.libelle)}, l'écart brut et l'écart corrigé sont de signes opposés : "
+    # Un écart inconnu (case vide) n'est jamais compté comme contraire.
+    contraires = par_produit.filter((pl.col("ecart_brut_pourcent") >= 0) != (pl.col("ecart_reference_pourcent") >= 0))
+    if not contraires.is_empty():
+        points.append(f"**Saisonnalité** : pour {', '.join(contraires['libelle'])}, l'écart brut et l'écart corrigé sont de signes opposés : "
                       "seul l'écart corrigé tient compte de la période.")
     points.append(f"**Écart brut ou corrigé** : brut {ecart(chiffres['ecart_brut_pourcent'])} (saisons mélangées), "
                   f"corrigé {ecart(chiffres['ecart_reference_pourcent'])} (même période de l'année précédente, recalée).")
@@ -286,7 +294,7 @@ def onglet_ventes_tg_globales(connexion, codes_pharmacies: tuple[str, ...], vers
                 for ligne, couleur in zip(reference["par_emplacement"], graphiques.PALETTE)}
     performance = performance_parc(connexion, version, code_pharmacie, PERIODES_PARC[libelle_periode])
     chiffres = performance["indicateurs"]
-    st.caption(f"Du {performance['debut']:%d/%m/%Y} au {pd.Timestamp(performance['fin']) + pd.Timedelta(days=6):%d/%m/%Y}")
+    st.caption(f"Du {performance['debut']:%d/%m/%Y} au {performance['fin'] + dt.timedelta(days=6):%d/%m/%Y}")
 
     colonnes = st.columns(4)
     colonnes[0].metric("Évolution du chiffre d'affaires", ecart(chiffres["evolution_montant_pourcent"], 1),
@@ -301,26 +309,29 @@ def onglet_ventes_tg_globales(connexion, codes_pharmacies: tuple[str, ...], vers
                        help="produits vendus au-dessus de leur référence sur leurs semaines de mise en avant")
 
     st.subheader("Performance par emplacement")
-    par_emplacement = pd.DataFrame(performance["par_emplacement"])
-    if par_emplacement.empty:
+    par_emplacement = tableau_de_lignes(performance["par_emplacement"])
+    if par_emplacement.is_empty():
         st.info("Aucune mise en avant sur la période.")
         return
+    # La barre de progression va jusqu'au plus grand gain, au moins 1 % (aucun gain connu : None).
+    gain_maximum = float(max(1, par_emplacement["gain_moyen_pourcent"].max() or 1))
     st.dataframe(par_emplacement, hide_index=True, width="stretch", column_config={
         "code_emplacement": "Code", "libelle": "Emplacement", "type_emplacement": "Type",
         "nombre_diffusions": "Mises en avant", "nombre_produits": "Produits", "nombre_semaines_produit": "Semaines-produits",
         "taux_occupation_pourcent": st.column_config.NumberColumn("Occupation (%)", format="%d"),
         "montant_ttc": st.column_config.NumberColumn("CA TTC (€)", format="%.0f"),
         "gain_moyen_pourcent": st.column_config.ProgressColumn(
-            "Gain moyen (%)", format="%+.0f", min_value=0, max_value=float(max(1, par_emplacement.gain_moyen_pourcent.max()))),
+            "Gain moyen (%)", format="%+.0f", min_value=0, max_value=gain_maximum),
         "montant_additionnel": st.column_config.NumberColumn("CA additionnel (€)", format="%+.0f"),
         "rentabilite": st.column_config.NumberColumn("Rentabilité", format="× %.1f",
                                                      help="CA additionnel ÷ coût supposé des semaines d'emplacement")})
 
     st.subheader("CA additionnel mois par mois")
-    mensuel = pd.DataFrame([{"mois": mois["mois"], "partiel": mois["partiel"], "code_emplacement": code, "montant_additionnel": valeur}
-                            for mois in performance["mensuel"] for code, valeur in mois["par_emplacement"].items()])
+    mensuel = tableau_de_lignes([{"mois": mois["mois"], "partiel": mois["partiel"], "code_emplacement": code,
+                                  "montant_additionnel": valeur}
+                                 for mois in performance["mensuel"] for code, valeur in mois["par_emplacement"].items()])
     st.altair_chart(graphiques.ca_additionnel_par_mois(mensuel, couleurs), width="stretch")
-    if mensuel.partiel.any():
+    if mensuel["partiel"].any():
         st.caption("\\* mois incomplet : la période commence ou se termine en cours de mois.")
 
     st.subheader("Méthode et limites")
@@ -350,7 +361,7 @@ def onglet_risque_rupture(connexion, codes_pharmacies: tuple[str, ...], version:
         st.info("Pas de calcul de risque de rupture pour cette pharmacie : relancer la phase 2.")
         return
     # Seuls les produits encore en stock sont pris en compte : ceux déjà en rupture ne sont ni simulés ni affichés.
-    st.caption(f"Calcul du {pd.Timestamp(compteurs['date_calcul']):%d/%m/%Y} · {compteurs['produits_simules']} produits en stock "
+    st.caption(f"Calcul du {compteurs['date_calcul']:%d/%m/%Y} · {compteurs['produits_simules']} produits en stock "
                "simulés (1 000 scénarios chacun).")
 
     colonnes = st.columns(4)
@@ -373,14 +384,15 @@ def onglet_risque_rupture(connexion, codes_pharmacies: tuple[str, ...], version:
             "Survol d'une ligne : stock, commandes en cours et risque.",
         ])
 
-    produits = pd.DataFrame(calculs.selection_tuile(risques["produits"], horizon, len(risques["produits"])))
+    produits = tableau_de_lignes(calculs.selection_tuile(risques["produits"], horizon, len(risques["produits"])))
 
     st.subheader("Produits")
     if niveau != "tous":
-        produits = produits[produits[f"risque_{horizon}j"] == niveau]
-    st.dataframe(produits[["code_produit", "libelle", "categorie", "stock_actuel", "en_cours_fournisseur", "demande_moyenne_jour",
-                           "couverture_jours", f"risque_{horizon}j", "proba_rupture_15j", "proba_rupture_30j",
-                           "proba_rupture_60j", f"proba_sans_commande_{horizon}j", "jour_rupture_median"]],
+        produits = produits.filter(pl.col(f"risque_{horizon}j") == niveau)
+    st.dataframe(produits.select("code_produit", "libelle", "categorie", "stock_actuel", "en_cours_fournisseur",
+                                 "demande_moyenne_jour", "couverture_jours", f"risque_{horizon}j", "proba_rupture_15j",
+                                 "proba_rupture_30j", "proba_rupture_60j", f"proba_sans_commande_{horizon}j",
+                                 "jour_rupture_median"),
                  hide_index=True, width="stretch", column_config={
                      "code_produit": "Code", "libelle": "Produit", "categorie": "Catégorie", "stock_actuel": "Stock",
                      "en_cours_fournisseur": "En-cours",
@@ -395,7 +407,7 @@ def onglet_risque_rupture(connexion, codes_pharmacies: tuple[str, ...], version:
                      "jour_rupture_median": st.column_config.NumberColumn("1re rupture (jour)", format="j+%d")})
     st.caption(f"{len(produits)} produit(s).")
     st.download_button("Télécharger la liste (CSV pour Excel)", key="rupture_csv",
-                       data=pd.DataFrame(risques["produits"]).to_csv(sep=";", decimal=",", index=False).encode("utf-8-sig"),
+                       data=csv_pour_excel(tableau_de_lignes(risques["produits"])),
                        file_name=f"risques_rupture_{code_pharmacie}.csv", mime="text/csv")
 
 
@@ -410,23 +422,24 @@ def onglet_prevision(connexion, codes_pharmacies: tuple[str, ...], version: str)
         st.info("Pas de prévision pour cette pharmacie : il faut au moins 86 semaines de données "
                 "(56 d'historique, 26 de test, 4 à prévoir).")
         return
-    produits = pd.DataFrame(prevision["produits"])
+    produits = tableau_de_lignes(prevision["produits"])
     semaines_prevues = prevision["semaines_prevues"]
-    libelles = {"": "Tous les produits", **{ligne.code_produit: f"{ligne.code_produit} · {ligne.libelle}"
-                                            for ligne in produits.itertuples()}}
+    libelles = {"": "Tous les produits", **{code: f"{code} · {libelle}"
+                                            for code, libelle in produits.select("code_produit", "libelle").iter_rows()}}
     produit_choisi = droite.selectbox("Produit du graphique (le plus demandé d'abord)", options=list(libelles),
                                       format_func=lambda code: libelles.get(code, code), key="prevision_produit")
     st.caption(f"Semaines du {semaines_prevues[0]:%d/%m/%Y} au {semaines_prevues[-1]:%d/%m/%Y} · "
                f"dernière semaine connue : {prevision['semaines_passees'][-1]:%d/%m/%Y} · {len(produits)} produits")
 
-    evaluation = pd.DataFrame(prevision["evaluation"])
-    erreur_modele = evaluation[(evaluation.methode == calculs.METHODE_MODELE) & (evaluation.horizon == "tous")].wape_pourcent.iloc[0]
-    meilleure_simple = evaluation[(evaluation.methode != calculs.METHODE_MODELE) & (evaluation.horizon == "tous")].wape_pourcent.min()
-    totaux = [sum(valeurs) for valeurs in zip(*produits.demande_prevue)]
+    evaluation = tableau_de_lignes(prevision["evaluation"])
+    tous_horizons = evaluation.filter(pl.col("horizon") == "tous")
+    erreur_modele = tous_horizons.filter(pl.col("methode") == calculs.METHODE_MODELE)["wape_pourcent"][0]
+    meilleure_simple = tous_horizons.filter(pl.col("methode") != calculs.METHODE_MODELE)["wape_pourcent"].min()
+    totaux = [sum(valeurs) for valeurs in zip(*produits["demande_prevue"])]
     colonnes = st.columns(6)
     for rang, (colonne, semaine, total) in enumerate(zip(colonnes, semaines_prevues, totaux), start=1):
         colonne.metric(f"S+{rang} · {semaine:%d/%m} (unités)", nombre(total), help="demande prévue, tous produits")
-    colonnes[4].metric("Produits avec un manque", nombre(int((produits.manque_estime > 0).sum())),
+    colonnes[4].metric("Produits avec un manque", nombre(len(produits.filter(pl.col("manque_estime") > 0))),
                        help="stock + commandes en cours < demande prévue sur 4 semaines")
     colonnes[5].metric("Erreur du modèle (WAPE)", f"{nombre(erreur_modele, 1)} %",
                        delta=f"{nombre(erreur_modele - meilleure_simple, 1)} points vs meilleure méthode simple",
@@ -435,37 +448,38 @@ def onglet_prevision(connexion, codes_pharmacies: tuple[str, ...], version: str)
     st.subheader("Demande des 12 dernières semaines et des 4 semaines prévues")
     st.caption("Demande = ventes + ventes perdues pendant les ruptures.")
     if produit_choisi:
-        ligne = produits.set_index("code_produit").loc[produit_choisi]
-        passe, prevu = list(ligne.demande_passee), list(ligne.demande_prevue)
+        ligne = produits.row(by_predicate=pl.col("code_produit") == produit_choisi, named=True)
+        passe, prevu = ligne["demande_passee"], ligne["demande_prevue"]
     else:
-        passe = [sum(valeurs) for valeurs in zip(*produits.demande_passee)]
+        passe = [sum(valeurs) for valeurs in zip(*produits["demande_passee"])]
         prevu = totaux
-    semaines = pd.DataFrame(
-        [{"semaine": semaine, "libelle": f"{semaine:%d/%m}", "demande": valeur, "periode": "Demande passée"}
+    semaines = tableau_de_lignes(
+        [{"semaine": semaine, "libelle": f"{semaine:%d/%m}", "demande": float(valeur), "periode": "Demande passée"}
          for semaine, valeur in zip(prevision["semaines_passees"], passe)]
         + [{"semaine": semaine, "libelle": f"S+{rang}", "demande": valeur, "periode": "Demande prévue"}
            for rang, (semaine, valeur) in enumerate(zip(semaines_prevues, prevu), start=1)])
-    semaines["semaine"] = pd.to_datetime(semaines.semaine)
     st.altair_chart(graphiques.demande_passee_et_prevue(semaines), width="stretch")
 
     st.subheader("Demande prévue par produit")
     st.caption("Manque estimé = demande prévue sur 4 semaines − stock − commandes en cours (indication simple, sans délai de livraison).")
     filtre_texte, filtre_categorie, filtre_manque = st.columns([3, 2, 2])
     texte = filtre_texte.text_input("Filtrer : code ou libellé", key="prevision_texte").strip().lower()
-    categorie = filtre_categorie.selectbox("Catégorie", options=["toutes", *sorted(produits.categorie.unique())], key="prevision_categorie")
+    categorie = filtre_categorie.selectbox("Catégorie", options=["toutes", *sorted(set(produits["categorie"]))], key="prevision_categorie")
     seulement_manque = filtre_manque.checkbox("Seulement les produits avec un manque", key="prevision_manque")
-    tableau = produits.assign(**{f"S+{rang}": produits.demande_prevue.map(lambda valeurs, position=rang - 1: valeurs[position])
-                                 for rang in range(1, len(semaines_prevues) + 1)})
+    # Une colonne par semaine prévue : S+1 est la première valeur de la liste demande_prevue.
+    tableau = produits.with_columns(pl.col("demande_prevue").list.get(rang - 1).alias(f"S+{rang}")
+                                    for rang in range(1, len(semaines_prevues) + 1))
     if texte:
-        tableau = tableau[tableau.code_produit.str.lower().str.contains(texte, regex=False)
-                          | tableau.libelle.str.lower().str.contains(texte, regex=False)]
+        # literal=True : le texte tapé est cherché tel quel, ce n'est jamais une expression régulière.
+        tableau = tableau.filter(pl.any_horizontal(
+            pl.col("code_produit", "libelle").str.to_lowercase().str.contains(texte, literal=True)))
     if categorie != "toutes":
-        tableau = tableau[tableau.categorie == categorie]
+        tableau = tableau.filter(pl.col("categorie") == categorie)
     if seulement_manque:
-        tableau = tableau[tableau.manque_estime > 0]
+        tableau = tableau.filter(pl.col("manque_estime") > 0)
     colonnes_semaines = [f"S+{rang}" for rang in range(1, len(semaines_prevues) + 1)]
-    st.dataframe(tableau[["code_produit", "libelle", "categorie", "moyenne_4_semaines", *colonnes_semaines,
-                          "demande_prevue_4_semaines", "stock_fin", "en_cours_fournisseur", "manque_estime"]],
+    st.dataframe(tableau.select("code_produit", "libelle", "categorie", "moyenne_4_semaines", *colonnes_semaines,
+                                "demande_prevue_4_semaines", "stock_fin", "en_cours_fournisseur", "manque_estime"),
                  hide_index=True, width="stretch", column_config={
                      "code_produit": "Code", "libelle": "Produit", "categorie": "Catégorie",
                      "moyenne_4_semaines": st.column_config.NumberColumn("Moyenne 4 sem.", format="%.1f"),
@@ -474,20 +488,22 @@ def onglet_prevision(connexion, codes_pharmacies: tuple[str, ...], version: str)
                      "stock_fin": "Stock", "en_cours_fournisseur": "En-cours", "manque_estime": "Manque estimé"})
     st.caption(f"{len(tableau)} produit(s), les plus demandés d'abord.")
     st.download_button("Télécharger la prévision (CSV pour Excel)", key="prevision_csv",
-                       data=tableau.drop(columns=["demande_passee", "demande_prevue"]).to_csv(
-                           sep=";", decimal=",", index=False).encode("utf-8-sig"),
+                       data=csv_pour_excel(tableau.drop("demande_passee", "demande_prevue")),
                        file_name=f"prevision_ventes_{code_pharmacie}.csv", mime="text/csv")
 
     gauche, droite = st.columns(2)
     with gauche:
         st.subheader("Qualité des prévisions")
-        st.caption(f"Erreur mesurée du {pd.Timestamp(evaluation.debut_test.iloc[0]):%d/%m/%Y} au "
-                   f"{pd.Timestamp(evaluation.fin_test.iloc[0]):%d/%m/%Y}, sur des semaines jamais vues par le modèle. "
+        st.caption(f"Erreur mesurée du {evaluation['debut_test'][0]:%d/%m/%Y} au "
+                   f"{evaluation['fin_test'][0]:%d/%m/%Y}, sur des semaines jamais vues par le modèle. "
                    "WAPE = erreur totale / volume total.")
-        qualite = evaluation.pivot(index="methode", columns="horizon", values="wape_pourcent")
-        qualite.columns = [f"WAPE S+{colonne} (%)" if colonne != "tous" else "WAPE tous (%)" for colonne in qualite.columns]
-        biais = evaluation[evaluation.horizon == "tous"].set_index("methode").biais_pourcent.rename("Biais (%)")
-        st.dataframe(qualite.join(biais).sort_values("WAPE tous (%)").reset_index().rename(columns={"methode": "Méthode"}),
+        # Une ligne par méthode, une colonne par horizon (S+1 à S+4, puis tous).
+        nom_de_colonne = (pl.when(pl.col("horizon") == "tous").then(pl.lit("WAPE tous (%)"))
+                          .otherwise(pl.format("WAPE S+{} (%)", "horizon")))
+        qualite = evaluation.sort("horizon").with_columns(nom_de_colonne.alias("nom_de_colonne")).pivot(
+            on="nom_de_colonne", index="methode", values="wape_pourcent")
+        biais = tous_horizons.select("methode", pl.col("biais_pourcent").alias("Biais (%)"))
+        st.dataframe(qualite.join(biais, on="methode").sort("WAPE tous (%)").rename({"methode": "Méthode"}),
                      hide_index=True, width="stretch")
         ecrire_points([
             "Un modèle ne vaut que s'il fait mieux que des règles simples : **naïf** (dernière semaine), "
@@ -498,7 +514,7 @@ def onglet_prevision(connexion, codes_pharmacies: tuple[str, ...], version: str)
         ])
     with droite:
         st.subheader("Erreur du modèle par catégorie")
-        st.dataframe(pd.DataFrame(prevision["categories"]), hide_index=True, width="stretch", column_config={
+        st.dataframe(tableau_de_lignes(prevision["categories"]), hide_index=True, width="stretch", column_config={
             "categorie": "Catégorie", "mae": st.column_config.NumberColumn("Erreur moyenne (unités)", format="%.2f"),
             "wape_pourcent": st.column_config.NumberColumn("WAPE (%)", format="%.1f"),
             "biais_pourcent": st.column_config.NumberColumn("Biais (%)", format="%+.1f")})

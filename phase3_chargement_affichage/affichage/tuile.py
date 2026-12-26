@@ -13,7 +13,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pandas as pd
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from affichage.graphiques import COULEURS_RISQUE
@@ -39,13 +38,13 @@ def donnees_tuile_rupture(risques: dict, horizon: int, nombre_lignes: int = NOMB
         lignes.append({
             "libelle": produit["libelle"],
             "detail": f"{produit['code_produit']} · {probabilite} %",
-            "valeur": "0" if jours is None or pd.isna(jours) or jours < 1 else f"{jours:.0f}",
+            "valeur": "0" if jours is None or jours < 1 else f"{jours:.0f}",
             "unite": "j",
             "couleur": COULEURS_RISQUE[produit[f"risque_{horizon}j"]],
             "infobulle": (f"Stock {produit['stock_actuel']} · en-cours {produit['en_cours_fournisseur']} · "
                           f"risque {probabilite} % à {horizon} j"),
         })
-    date_calcul = pd.Timestamp(compteurs["date_calcul"]).strftime("%d/%m/%Y")
+    date_calcul = compteurs["date_calcul"].strftime("%d/%m/%Y")
     return {
         "titre": "Couverture produits à risque" + (f" — {nom_pharmacie}" if nom_pharmacie else ""),
         "sous_titre": (f"Jours de stock restants · risque à {horizon} j · calcul du {date_calcul} · "

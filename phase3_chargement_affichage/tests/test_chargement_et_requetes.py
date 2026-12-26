@@ -21,7 +21,7 @@ def connexion(chaine):
 
 
 def tous_les_filtres(connexion) -> Filtres:
-    pharmacies = tuple(requetes.liste_pharmacies(connexion).code_pharmacie)
+    pharmacies = tuple(requetes.liste_pharmacies(connexion)["code_pharmacie"])
     mois = requetes.liste_mois(connexion)
     return Filtres(pharmacies=pharmacies, mois_debut=mois[0], mois_fin=mois[-1])
 
@@ -89,16 +89,16 @@ def test_valeur_piegee_sans_effet(connexion):
     tous = tous_les_filtres(connexion)
     piege = Filtres(pharmacies=("PH0001' OR 1=1 --",), mois_debut=tous.mois_debut, mois_fin=tous.mois_fin)
     assert requetes.indicateurs(connexion, piege)["chiffre_affaires_ttc"] is None
-    assert requetes.repartition_abc(connexion, "x'; DROP TABLE dim_produit; --").empty
+    assert requetes.repartition_abc(connexion, "x'; DROP TABLE dim_produit; --").is_empty()
     assert connexion.sql("SELECT COUNT(*) FROM dim_produit").fetchall()[0][0] > 0
 
 
 def test_requetes_des_onglets(connexion):
     filtres = tous_les_filtres(connexion)
-    assert set(requetes.repartition_abc(connexion, filtres.pharmacies[1]).classe_abc) == {"A", "B", "C"}
+    assert set(requetes.repartition_abc(connexion, filtres.pharmacies[1])["classe_abc"]) == {"A", "B", "C"}
     assert len(requetes.meilleurs_produits(connexion, filtres.pharmacies[1], 5)) == 5
-    assert set(requetes.effet_par_exposition(connexion).exposition) >= {"TETE_DE_GONDOLE"}
-    assert not requetes.saisonnalite(connexion).empty
-    assert not requetes.unites_gratuites(connexion).empty
-    assert not requetes.stock_par_mois(connexion, filtres).empty
-    assert requetes.qualite_par_table(connexion).lignes_rejetees.sum() > 0
+    assert set(requetes.effet_par_exposition(connexion)["exposition"]) >= {"TETE_DE_GONDOLE"}
+    assert not requetes.saisonnalite(connexion).is_empty()
+    assert not requetes.unites_gratuites(connexion).is_empty()
+    assert not requetes.stock_par_mois(connexion, filtres).is_empty()
+    assert requetes.qualite_par_table(connexion)["lignes_rejetees"].sum() > 0

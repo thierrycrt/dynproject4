@@ -33,7 +33,7 @@ Avec Docker : `docker compose run --rm phase2` (lit `data/controle`, écrit `dat
 
 | Dossier ou fichier | Contenu |
 |---|---|
-| `etoile/` | `dim_*` et `fait_*` en Parquet (lisible par DuckDB, pandas, Power BI) |
+| `etoile/` | `dim_*` et `fait_*` en Parquet (lisible par DuckDB, Polars, Power BI) |
 | `analyses/` | `analyse_*` en Parquet et en CSV (`;`, décimale `,`, lisible dans Excel) |
 | `dictionnaire_des_donnees.csv` | chaque table, chaque colonne, son type, le nombre de lignes |
 | `manifeste.json` | tables produites et durée |
@@ -114,6 +114,7 @@ Prévision (moyenne des 20 pharmacies, 26 semaines de test) : erreur (WAPE) du m
 | `transformation/execution.py` | exécution des SQL (certains lot par lot), export |
 | `transformation/base_de_travail.py` | base DuckDB : mémoire, dossiers autorisés, réglages verrouillés |
 | `transformation/calcul_par_pharmacie.py` | analyses en Python, une pharmacie à la fois, sur plusieurs cœurs |
+| `transformation/lecture.py` | résultat d'une requête SQL dans un tableau Polars |
 | `transformation/reference_mises_en_avant.py`, `prevision.py`, `risque_rupture.py` | calculs d'une pharmacie |
 | `sql/01_preparation.sql` | typage des colonnes |
 | `sql/02_dimensions.sql` | dimensions |

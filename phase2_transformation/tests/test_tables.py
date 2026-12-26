@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import duckdb
-import pandas as pd
+import polars as pl
 import pytest
 
 import evaluer_effet_mises_en_avant
@@ -23,14 +23,14 @@ TABLES_ATTENDUES = {
 
 def lire_propre(chaine, table):
     dossier_table = chaine["controle"] / "propre" / table
-    return duckdb.read_parquet(str(dossier_table / "*.parquet")).df()
+    return duckdb.read_parquet(str(dossier_table / "*.parquet")).pl()
 
 
 def test_toutes_les_tables_produites(chaine):
     produites = {fichier.stem for fichier in chaine["entrepot"].rglob("*.parquet")}
     assert produites == TABLES_ATTENDUES
-    dictionnaire = pd.read_csv(chaine["entrepot"] / "dictionnaire_des_donnees.csv", sep=";")
-    assert set(dictionnaire.table) == TABLES_ATTENDUES
+    dictionnaire = pl.read_csv(chaine["entrepot"] / "dictionnaire_des_donnees.csv", separator=";")
+    assert set(dictionnaire["table"]) == TABLES_ATTENDUES
     # Les fichiers de travail sont effacés.
     assert {element.name for element in chaine["entrepot"].iterdir()} == {
         "etoile", "analyses", "dictionnaire_des_donnees.csv", "manifeste.json"}
@@ -112,6 +112,7 @@ def test_effet_tete_de_gondole_pharmacie_test(requete):
 
 def test_effet_estime_proche_de_la_verite(chaine):
     resultat = evaluer_effet_mises_en_avant.evaluer(chaine["source"], chaine["entrepot"])
-    tetes = resultat[(resultat.groupe == "pharmacies réelles") & (resultat.exposition == "TETE_DE_GONDOLE")].iloc[0]
-    assert abs(tetes.ecart_relatif_pourcent) < 10
-    assert tetes.effet_estime_phase2 > 1.3
+    tetes = resultat.row(by_predicate=(pl.col("groupe") == "pharmacies réelles")
+                         & (pl.col("exposition") == "TETE_DE_GONDOLE"), named=True)
+    assert abs(tetes["ecart_relatif_pourcent"]) < 10
+    assert tetes["effet_estime_phase2"] > 1.3

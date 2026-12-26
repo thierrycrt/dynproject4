@@ -1,6 +1,7 @@
-"""La v4 (DuckDB) doit donner exactement les mêmes résultats que la v3 (pandas).
+"""La v4 (DuckDB et Polars) doit donner exactement les mêmes résultats que la v3 (pandas).
 
-La v3 est gardée dans tests/version_v3. Les deux versions contrôlent les mêmes jeux :
+La v3 est gardée dans tests/version_v3 : c'est la seule partie du projet qui a encore besoin de pandas.
+Les deux versions contrôlent les mêmes jeux :
   * le jeu propre et le jeu avec erreurs de donnees_essai ;
   * un jeu abîmé au hasard (graine fixe), avec des cas entre plusieurs mois.
 """
@@ -11,10 +12,10 @@ import random
 import shutil
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 import pytest
 
-from conftest import DATE_EXTRACTION, lire_propre, sans_message
+from conftest import DATE_EXTRACTION, lire_csv_en_texte, lire_propre, sans_message
 from controle.orchestration import executer_phase1 as executer_v4
 from controle.rapport import EXPLICATION_DES_REGLES
 from controle.schemas import TABLES
@@ -86,9 +87,10 @@ def ajouter_cas_entre_plusieurs_mois(dossier: Path) -> None:
 
 def changer_les_colonnes(chemin: Path) -> None:
     """Colonnes dans un autre ordre, avec une colonne en plus."""
-    contenu = pd.read_csv(chemin, sep=";", dtype=str, keep_default_na=False)
-    contenu = contenu[list(reversed(contenu.columns))].assign(colonne_en_plus="à ignorer")
-    contenu.to_csv(chemin, sep=";", index=False, encoding="utf-8")
+    # Sans remplacer les cases vides : elles doivent rester vides dans le fichier.
+    contenu = pl.read_csv(chemin, separator=";", infer_schema=False)
+    contenu = contenu.select(reversed(contenu.columns)).with_columns(pl.lit("à ignorer").alias("colonne_en_plus"))
+    contenu.write_csv(chemin, separator=";")
 
 
 @pytest.fixture(scope="session")
@@ -109,10 +111,10 @@ def jeu_abime(jeu_avec_erreurs, tmp_path_factory) -> Path:
 def verifier_memes_resultats(dossier_v3: Path, dossier_v4: Path) -> None:
     """Mêmes lignes propres, dans le même ordre, et mêmes fichiers de suivi à l'octet près."""
     for table in TABLES:
-        propres_v3 = pd.read_csv(dossier_v3 / "propre" / f"{table.nom}.csv", sep=";", dtype=str, keep_default_na=False)
+        propres_v3 = lire_csv_en_texte(dossier_v3 / "propre" / f"{table.nom}.csv")
         propres_v4 = lire_propre(dossier_v4, table.nom)
-        assert list(propres_v3.columns) == list(propres_v4.columns), table.nom
-        assert propres_v3.values.tolist() == propres_v4.values.tolist(), table.nom
+        assert propres_v3.columns == propres_v4.columns, table.nom
+        assert propres_v3.rows() == propres_v4.rows(), table.nom
 
     def autres_fichiers(dossier: Path) -> set[str]:
         return {fichier.relative_to(dossier).as_posix() for fichier in dossier.rglob("*")
@@ -143,5 +145,5 @@ def test_jeu_abime_identique(jeu_abime, tmp_path):
     executer_v4(jeu_abime, sortie_v4, DATE_EXTRACTION, afficher=sans_message)
     verifier_memes_resultats(sortie_v3, sortie_v4)
     # Le jeu abîmé doit déclencher toutes les règles, sinon la comparaison prouve peu de choses.
-    regles_vues = set(pd.read_csv(sortie_v4 / "resume_par_regle.csv", sep=";").regle)
+    regles_vues = set(lire_csv_en_texte(sortie_v4 / "resume_par_regle.csv")["regle"])
     assert set(EXPLICATION_DES_REGLES) == regles_vues

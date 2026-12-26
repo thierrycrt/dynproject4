@@ -15,9 +15,10 @@ import os
 import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
-import pandas as pd
+import polars as pl
 from threadpoolctl import threadpool_limits
 
 from . import prevision, reference_mises_en_avant, risque_rupture
@@ -49,7 +50,7 @@ def preparer_processus(base_de_travail: Path, dossier_temporaire: Path) -> None:
     _connexions_de_lecture["base"] = connexion
 
 
-def calculer_une_pharmacie(code_pharmacie: str) -> tuple[dict[str, pd.DataFrame], dict[str, float]]:
+def calculer_une_pharmacie(code_pharmacie: str) -> tuple[dict[str, pl.DataFrame], dict[str, float]]:
     """Toutes les analyses d'une pharmacie : ({nom de table: lignes}, {nom d'étape: durée})."""
     tables, durees = {}, {}
     # Un seul cœur par processus : les processus se partagent déjà les cœurs.
@@ -59,6 +60,20 @@ def calculer_une_pharmacie(code_pharmacie: str) -> tuple[dict[str, pd.DataFrame]
             tables.update(module.calculer(_connexions_de_lecture["base"], code_pharmacie))
             durees[nom_etape] = time.time() - debut
     return tables, durees
+
+
+@contextmanager
+def un_coeur_par_processus():
+    """Les processus lancés ici n'utilisent qu'un cœur pour Polars : ils se partagent déjà les cœurs."""
+    ancienne_valeur = os.environ.get("POLARS_MAX_THREADS")
+    os.environ["POLARS_MAX_THREADS"] = "1"
+    try:
+        yield
+    finally:
+        if ancienne_valeur is None:
+            del os.environ["POLARS_MAX_THREADS"]
+        else:
+            os.environ["POLARS_MAX_THREADS"] = ancienne_valeur
 
 
 def resultats_des_pharmacies(codes_pharmacies: list[str], base_de_travail: Path, dossier_temporaire: Path,
@@ -78,7 +93,8 @@ def resultats_des_pharmacies(codes_pharmacies: list[str], base_de_travail: Path,
         # Quelques pharmacies d'avance seulement : les résultats ne s'accumulent pas en mémoire.
         en_attente = deque()
         for code_pharmacie in codes_pharmacies:
-            en_attente.append(groupe.submit(calculer_une_pharmacie, code_pharmacie))
+            with un_coeur_par_processus():        # les processus démarrent au premier « submit »
+                en_attente.append(groupe.submit(calculer_une_pharmacie, code_pharmacie))
             if len(en_attente) >= 3 * processus:
                 yield en_attente.popleft().result()
         while en_attente:
@@ -95,9 +111,11 @@ def creer_tables(connexion) -> None:
             connexion.execute(f"CREATE TABLE {nom_table} ({definition})")
 
 
-def enregistrer(connexion, nom_table: str, code_pharmacie: str, lignes: pd.DataFrame) -> None:
+def enregistrer(connexion, nom_table: str, code_pharmacie: str, lignes: pl.DataFrame) -> None:
     """Ajoute les lignes d'une pharmacie à une table de résultats."""
-    lignes = lignes.assign(code_pharmacie=code_pharmacie)
+    if lignes.is_empty():
+        return
+    lignes = lignes.with_columns(pl.lit(code_pharmacie).alias("code_pharmacie"))
     connexion.register("lignes_a_ajouter", lignes)
     connexion.execute(f"INSERT INTO {nom_table} BY NAME SELECT * FROM lignes_a_ajouter")
     connexion.unregister("lignes_a_ajouter")

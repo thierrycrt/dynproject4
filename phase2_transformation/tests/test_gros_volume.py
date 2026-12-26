@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import duckdb
-import pandas as pd
+import polars as pl
+import polars.selectors as colonnes_de_type
 import pytest
+from polars.testing import assert_frame_equal
 
 from conftest import sans_message
 from transformation import calcul_par_pharmacie, execution
@@ -41,13 +43,12 @@ REQUETE_TEMOINS_DIRECTE = """
 """
 
 
-def lire_tables(base, noms_tables) -> dict[str, pd.DataFrame]:
+def lire_tables(base, noms_tables) -> dict[str, pl.DataFrame]:
     """Le contenu des tables, lignes triées, montants arrondis (l'ordre des additions change la 12e décimale)."""
     connexion = duckdb.connect(str(base), read_only=True)
     try:
-        tables = {nom: connexion.execute(f"SELECT * FROM {nom} ORDER BY ALL").df() for nom in noms_tables}
-        return {nom: table.round({colonne: 6 for colonne in table.select_dtypes("float").columns})
-                for nom, table in tables.items()}
+        tables = {nom: connexion.sql(f"SELECT * FROM {nom} ORDER BY ALL").pl() for nom in noms_tables}
+        return {nom: table.with_columns(colonnes_de_type.float().round(6)) for nom, table in tables.items()}
     finally:
         connexion.close()
 
@@ -73,7 +74,7 @@ def test_les_lots_ne_changent_pas_les_ventes(chaine, tmp_path, monkeypatch):
         contenus.append(lire_tables(base, tables))
     for nom_table in tables:
         assert len(contenus[0][nom_table]) > 0
-        pd.testing.assert_frame_equal(contenus[0][nom_table], contenus[1][nom_table])
+        assert_frame_equal(contenus[0][nom_table], contenus[1][nom_table])
 
 
 def test_le_nombre_de_processus_ne_change_pas_les_resultats(chaine, tmp_path):
@@ -88,7 +89,7 @@ def test_le_nombre_de_processus_ne_change_pas_les_resultats(chaine, tmp_path):
         contenus.append(lire_tables(resultats, noms_tables))
     for nom_table in noms_tables:
         assert len(contenus[0][nom_table]) > 0
-        pd.testing.assert_frame_equal(contenus[0][nom_table], contenus[1][nom_table])
+        assert_frame_equal(contenus[0][nom_table], contenus[1][nom_table])
 
 
 def test_chaque_fichier_par_lot_se_limite_au_lot():
@@ -103,27 +104,26 @@ def test_nombre_de_processus(demande, pharmacies, attendu):
     assert calcul_par_pharmacie.nombre_de_processus(demande, pharmacies) == attendu
 
 
-def test_csv_ecrit_par_morceaux(tmp_path, monkeypatch):
+def ecrire_en_csv(texte_sql: str, dossier) -> list[str]:
+    """Range le résultat d'une requête dans un fichier Parquet, le recopie en CSV et renvoie les lignes du CSV."""
+    with duckdb.connect() as connexion:
+        connexion.sql(texte_sql).write_parquet(str(dossier / "essai.parquet"))
+    execution.ecrire_csv(dossier / "essai.parquet", dossier / "essai.csv")
+    return (dossier / "essai.csv").read_text(encoding="utf-8").splitlines()
+
+
+def test_csv_lisible_dans_excel(tmp_path):
     """Un seul en-tête, toutes les lignes, et des entiers écrits sans décimale même à côté d'une case vide."""
-    monkeypatch.setattr(execution, "BLOCS_PAR_MORCEAU_CSV", 1)
-    connexion = duckdb.connect()
-    connexion.execute("""
-        CREATE TABLE analyse_essai AS
+    lignes = ecrire_en_csv("""
         SELECT CAST(numero AS INTEGER) AS numero,
                CASE WHEN numero <> 9000 THEN CAST(numero AS INTEGER) END AS entier_avec_vide,
                numero / 4 AS decimal, 'texte ; é' AS texte, DATE '2025-01-06' AS jour, numero % 2 = 0 AS pair
-        FROM range(10000) AS serie(numero)""")
-    execution.ecrire_csv(connexion, "analyse_essai", tmp_path / "morceaux.csv")
-    lignes = (tmp_path / "morceaux.csv").read_text(encoding="utf-8").splitlines()
+        FROM range(10000) AS serie(numero)""", tmp_path)
     assert len(lignes) == 10001 and lignes[0] == "numero;entier_avec_vide;decimal;texte;jour;pair"
     assert lignes[1] == '0;0;0,0;"texte ; é";2025-01-06;True'
     assert lignes[9001] == '9000;;2250,0;"texte ; é";2025-01-06;True'
-    connexion.close()
 
 
 def test_csv_d_une_table_vide(tmp_path):
-    connexion = duckdb.connect()
-    connexion.execute("CREATE TABLE analyse_vide (code_produit VARCHAR, quantite INTEGER)")
-    execution.ecrire_csv(connexion, "analyse_vide", tmp_path / "vide.csv")
-    assert (tmp_path / "vide.csv").read_text(encoding="utf-8").strip() == "code_produit;quantite"
-    connexion.close()
+    lignes = ecrire_en_csv("SELECT 'PR00001' AS code_produit, 1 AS quantite WHERE false", tmp_path)
+    assert lignes == ["code_produit;quantite"]

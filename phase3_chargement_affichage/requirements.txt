@@ -1,6 +1,7 @@
 duckdb>=1.4
 numpy>=1.26
-pandas>=2.1
+polars>=2.0
+pyarrow>=14
 streamlit>=1.40
 altair>=5
 jinja2>=3.1

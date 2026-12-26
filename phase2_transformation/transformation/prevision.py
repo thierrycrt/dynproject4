@@ -25,11 +25,15 @@ Sorties :
 """
 from __future__ import annotations
 
+import datetime as dt
+
 import numpy as np
-import pandas as pd
+import polars as pl
 from sklearn.ensemble import HistGradientBoostingRegressor
 
-SEMAINE = pd.Timedelta(weeks=1)
+from .lecture import lire_tableau
+
+SEMAINE = dt.timedelta(weeks=1)
 HORIZONS = (1, 2, 3, 4)
 SEMAINES_DE_TEST = 26
 # Il faut 56 semaines d'historique avant une origine (variables « l'an dernier »), plus le test.
@@ -59,62 +63,65 @@ METHODE_MODELE = "modèle"
 
 
 # ---------- 1. Table d'apprentissage ----------
-def table_apprentissage(ventes: pd.DataFrame, horizons=HORIZONS) -> pd.DataFrame:
+def table_apprentissage(ventes: pl.DataFrame, horizons=HORIZONS) -> pl.DataFrame:
     """Une ligne par (produit, semaine d'origine, horizon) : variables du passé + cible.
 
     ventes : une pharmacie, colonnes code_produit, semaine, demande, mise_en_avant, categorie, prix_vente_ttc.
     shift(k) avec k > 0 regarde k semaines EN ARRIÈRE ; shift(-h) regarde h semaines EN AVANT
     (seulement pour la cible et la mise en avant planifiée).
+    over("code_produit") : le calcul est fait produit par produit, jamais d'un produit à l'autre.
     """
-    ventes = ventes.sort_values(["code_produit", "semaine"]).reset_index(drop=True)
-    demande_par_produit = ventes.groupby("code_produit")["demande"]
+    ventes = ventes.sort("code_produit", "semaine")
+    demande = pl.col("demande")
 
     # Variables qui ne dépendent pas de l'horizon : uniquement le passé.
-    base = ventes[["code_produit", "semaine", "categorie", "prix_vente_ttc"]].copy()
-    for recul in range(4):
-        base[f"demande_{recul}"] = demande_par_produit.shift(recul)
-    for nombre_semaines in (4, 12, 52):
-        base[f"moyenne_{nombre_semaines}"] = (demande_par_produit.rolling(nombre_semaines).mean()
-                                              .reset_index(level=0, drop=True))
-    base["mise_en_avant_origine"] = ventes["mise_en_avant"]
-    demande_il_y_a_un_an = demande_par_produit.shift(52)
-    moyenne_4_il_y_a_un_an = (demande_il_y_a_un_an.groupby(ventes["code_produit"]).rolling(4).mean()
-                              .reset_index(level=0, drop=True))
-    base["facteur_niveau"] = base["moyenne_4"] / moyenne_4_il_y_a_un_an
+    moyenne_4 = demande.rolling_mean(4).over("code_produit")
+    moyenne_4_il_y_a_un_an = demande.shift(52).rolling_mean(4).over("code_produit")
+    base = ventes.select(
+        "code_produit", "semaine", "categorie", "prix_vente_ttc", "demande", "mise_en_avant",
+        *[demande.shift(recul).over("code_produit").alias(f"demande_{recul}") for recul in range(4)],
+        *[demande.rolling_mean(nombre_semaines).over("code_produit").alias(f"moyenne_{nombre_semaines}")
+          for nombre_semaines in (4, 12, 52)],
+        pl.col("mise_en_avant").alias("mise_en_avant_origine"),
+        # Aucune demande il y a un an : la tendance est inconnue (case vide).
+        pl.when(moyenne_4_il_y_a_un_an > 0).then(moyenne_4 / moyenne_4_il_y_a_un_an).alias("facteur_niveau"),
+    )
 
     morceaux = []
     for horizon in horizons:
-        table = base.copy()
-        table["horizon"] = horizon
-        table["semaine_cible"] = table["semaine"] + horizon * SEMAINE
-        # Autour de la cible c = t + h, l'an dernier : c-53, c-52, c-51, soit shift(53-h), shift(52-h), shift(51-h).
-        table["an_dernier"] = (demande_par_produit.shift(53 - horizon) + demande_par_produit.shift(52 - horizon)
-                               + demande_par_produit.shift(51 - horizon)) / 3
-        table["mise_en_avant_cible"] = ventes.groupby("code_produit")["mise_en_avant"].shift(-horizon)
-        table["cible"] = demande_par_produit.shift(-horizon)        # la valeur à prévoir
-        morceaux.append(table)
-    tout = pd.concat(morceaux, ignore_index=True)
-
-    tout["facteur_niveau"] = tout["facteur_niveau"].replace([np.inf, -np.inf], np.nan)
-    tout["naif_saisonnier"] = tout["an_dernier"] * tout["facteur_niveau"].fillna(1.0)
-    tout["numero_semaine_cible"] = tout["semaine_cible"].dt.isocalendar()["week"].astype(int)
-    tout["mois_cible"] = tout["semaine_cible"].dt.month
-    tout["categorie"] = tout["categorie"].astype("category")
-    # On garde les lignes dont tout le passé nécessaire existe (au moins 56 semaines d'historique).
-    return tout.dropna(subset=["demande_3", "moyenne_52", "an_dernier"]).reset_index(drop=True)
-
-
-def matrice(table: pd.DataFrame) -> pd.DataFrame:
-    """Les colonnes données au modèle, dans l'ordre de VARIABLES."""
-    return table[list(VARIABLES)]
+        # Autour de la cible c = t + h, l'an dernier : la moyenne de c-53, c-52 et c-51,
+        # soit une moyenne sur 3 semaines qui se termine en c-51 (shift(51-h)).
+        an_dernier = demande.shift(51 - horizon).rolling_mean(3)
+        morceaux.append(base.with_columns(
+            pl.lit(horizon, dtype=pl.Int64).alias("horizon"),
+            (pl.col("semaine") + horizon * SEMAINE).alias("semaine_cible"),
+            an_dernier.over("code_produit").alias("an_dernier"),
+            pl.col("mise_en_avant").shift(-horizon).over("code_produit").alias("mise_en_avant_cible"),
+            demande.shift(-horizon).over("code_produit").alias("cible"),        # la valeur à prévoir
+        ))
+    categories_triees = ventes["categorie"].drop_nulls().unique().sort()
+    return pl.concat(morceaux).with_columns(
+        (pl.col("an_dernier") * pl.col("facteur_niveau").fill_null(1.0)).alias("naif_saisonnier"),
+        pl.col("semaine_cible").dt.week().alias("numero_semaine_cible"),
+        pl.col("semaine_cible").dt.month().alias("mois_cible"),
+        # Chaque catégorie reçoit un numéro, dans l'ordre alphabétique.
+        pl.col("categorie").cast(pl.Enum(categories_triees)),
+    ).drop("demande", "mise_en_avant").drop_nulls(
+        # On garde les lignes dont tout le passé nécessaire existe (au moins 56 semaines d'historique).
+        ["demande_3", "moyenne_52", "an_dernier"])
 
 
-def decouper(table: pd.DataFrame, debut_test: pd.Timestamp):
+def matrice(table: pl.DataFrame) -> np.ndarray:
+    """Les colonnes données au modèle, dans l'ordre de VARIABLES. Une case vide devient NaN, accepté par le modèle."""
+    return (table.select(VARIABLES.keys())
+            .with_columns(pl.col("categorie").to_physical())        # le numéro de la catégorie
+            .cast(pl.Float64).to_numpy())
+
+
+def decouper(table: pl.DataFrame, debut_test: dt.date):
     """Apprentissage = cibles AVANT debut_test ; test = cibles à partir de debut_test. Jamais au hasard."""
-    connues = table["cible"].notna()
-    apprentissage = table[connues & (table["semaine_cible"] < debut_test)]
-    test = table[connues & (table["semaine_cible"] >= debut_test)]
-    return apprentissage, test
+    connues = table.filter(pl.col("cible").is_not_null())
+    return connues.filter(pl.col("semaine_cible") < debut_test), connues.filter(pl.col("semaine_cible") >= debut_test)
 
 
 # ---------- 2. Modèles ----------
@@ -125,10 +132,10 @@ def nouveau_modele() -> HistGradientBoostingRegressor:
     """
     return HistGradientBoostingRegressor(loss="poisson", learning_rate=0.05, max_iter=400, max_leaf_nodes=31,
                                          min_samples_leaf=40, l2_regularization=1.0,
-                                         categorical_features="from_dtype", random_state=0)
+                                         categorical_features=[list(VARIABLES).index("categorie")], random_state=0)
 
 
-def methodes_simples(table: pd.DataFrame) -> dict:
+def methodes_simples(table: pl.DataFrame) -> dict[str, pl.Series]:
     """Prévisions simples à battre : sans elles, impossible de dire si le modèle apporte quelque chose."""
     return {"naïf (= dernière semaine)": table["demande_0"],
             "moyenne 4 semaines": table["moyenne_4"],
@@ -136,54 +143,56 @@ def methodes_simples(table: pd.DataFrame) -> dict:
 
 
 # ---------- 3. Évaluation ----------
-def mesures(reel: pd.Series, prevu: pd.Series) -> dict:
+def mesures(reel: pl.Series, prevu: pl.Series) -> dict:
     """MAE : erreur moyenne en unités ; WAPE : erreurs / ventes ; biais : (prévu - réel) / réel (> 0 = surestime)."""
     erreur = prevu - reel
     total = reel.sum()
     return {"mae": float(erreur.abs().mean()),
-            "wape_pourcent": float(erreur.abs().sum() / total * 100) if total else np.nan,
-            "biais_pourcent": float(erreur.sum() / total * 100) if total else np.nan}
+            "wape_pourcent": float(erreur.abs().sum() / total * 100) if total else None,
+            "biais_pourcent": float(erreur.sum() / total * 100) if total else None}
 
 
-def evaluer(test: pd.DataFrame, previsions: dict) -> pd.DataFrame:
+def evaluer(test: pl.DataFrame, previsions: dict[str, pl.Series]) -> pl.DataFrame:
     """Une ligne par (méthode, horizon), plus une ligne « tous » horizons."""
     lignes = []
     for methode, prevu in previsions.items():
-        groupes = [(str(horizon), index) for horizon, index in test.groupby("horizon").groups.items()]
-        for horizon, index in groupes + [("tous", test.index)]:
-            lignes.append({"methode": methode, "horizon": horizon, **mesures(test.loc[index, "cible"], prevu.loc[index])})
-    return pd.DataFrame(lignes)
+        for horizon in test["horizon"].unique().sort():
+            est_a_cet_horizon = test["horizon"] == horizon
+            lignes.append({"methode": methode, "horizon": str(horizon),
+                           **mesures(test["cible"].filter(est_a_cet_horizon), prevu.filter(est_a_cet_horizon))})
+        lignes.append({"methode": methode, "horizon": "tous", **mesures(test["cible"], prevu)})
+    return pl.DataFrame(lignes, infer_schema_length=None)
 
 
 # ---------- 4. Une pharmacie ----------
-def prevoir_une_pharmacie(ventes: pd.DataFrame, semaines_de_test: int = SEMAINES_DE_TEST):
+def prevoir_une_pharmacie(ventes: pl.DataFrame, semaines_de_test: int = SEMAINES_DE_TEST):
     """Rend (prévisions futures, évaluation, erreur par catégorie) pour une pharmacie, ou None si trop peu d'historique."""
     table = table_apprentissage(ventes)
     derniere_semaine = ventes["semaine"].max()
     debut_test = derniere_semaine - (semaines_de_test - 1) * SEMAINE
     apprentissage, test = decouper(table, debut_test)
-    if apprentissage.empty or test.empty:
+    if apprentissage.is_empty() or test.is_empty():
         return None
 
     modele = nouveau_modele().fit(matrice(apprentissage), apprentissage["cible"])
-    previsions_test = {**methodes_simples(test),
-                       METHODE_MODELE: pd.Series(modele.predict(matrice(test)), index=test.index)}
-    evaluation = evaluer(test, previsions_test)
-    evaluation["debut_test"] = debut_test.date()
-    evaluation["fin_test"] = derniere_semaine.date()
-    erreur_par_categorie = pd.DataFrame([
-        {"categorie": categorie, **mesures(groupe["cible"], previsions_test[METHODE_MODELE].loc[groupe.index])}
-        for categorie, groupe in test.groupby("categorie", observed=True)])
+    previsions_test = {**methodes_simples(test), METHODE_MODELE: pl.Series(modele.predict(matrice(test)))}
+    evaluation = evaluer(test, previsions_test).with_columns(
+        pl.lit(debut_test).alias("debut_test"), pl.lit(derniere_semaine).alias("fin_test"))
+    test_avec_prevision = test.with_columns(previsions_test[METHODE_MODELE].alias("prevision_du_modele"))
+    erreur_par_categorie = pl.DataFrame([
+        {"categorie": categorie, **mesures(groupe["cible"], groupe["prevision_du_modele"])}
+        for (categorie,), groupe in test_avec_prevision.sort("categorie", maintain_order=True)
+        .group_by("categorie", maintain_order=True)], infer_schema_length=None)
 
     # Ré-apprentissage sur tout l'historique, puis prévision depuis la dernière semaine connue.
     # Les mises en avant après la fin des données ne sont pas connues : supposées absentes, comme la promo en V2.
-    connues = table[table["cible"].notna()]
+    connues = table.filter(pl.col("cible").is_not_null())
     modele_final = nouveau_modele().fit(matrice(connues), connues["cible"])
-    futur = table[table["semaine"] == derniere_semaine].copy()
-    futur["mise_en_avant_cible"] = futur["mise_en_avant_cible"].fillna(0)
-    futur["demande_prevue"] = np.clip(modele_final.predict(matrice(futur)), 0, None).round(1)
-    previsions = futur[["code_produit", "horizon", "semaine_cible", "demande_0", "moyenne_4", "demande_prevue"]].rename(
-        columns={"demande_0": "demande_derniere_semaine", "moyenne_4": "moyenne_4_semaines"})
+    futur = table.filter(pl.col("semaine") == derniere_semaine).with_columns(pl.col("mise_en_avant_cible").fill_null(0))
+    demande_prevue = np.clip(modele_final.predict(matrice(futur)), 0, None).round(1)
+    previsions = futur.select(
+        "code_produit", "horizon", "semaine_cible", pl.col("demande_0").alias("demande_derniere_semaine"),
+        pl.col("moyenne_4").alias("moyenne_4_semaines"), pl.Series("demande_prevue", demande_prevue))
     return previsions, evaluation, erreur_par_categorie
 
 
@@ -223,18 +232,16 @@ TABLES_PRODUITES = {
 }
 
 
-def calculer(connexion, code_pharmacie: str) -> dict[str, pd.DataFrame]:
+def calculer(connexion, code_pharmacie: str) -> dict[str, pl.DataFrame]:
     """Prévision d'une pharmacie : {nom de table: lignes}. Vide s'il y a trop peu d'historique."""
-    ventes = connexion.execute(REQUETE_VENTES, {"code_pharmacie": code_pharmacie}).df()
-    ventes["semaine"] = pd.to_datetime(ventes["semaine"])
-    if ventes["semaine"].nunique() < SEMAINES_MINIMUM:
+    ventes = lire_tableau(connexion, REQUETE_VENTES, {"code_pharmacie": code_pharmacie})
+    if ventes["semaine"].n_unique() < SEMAINES_MINIMUM:
         return {}
     resultat = prevoir_une_pharmacie(ventes)
     if resultat is None:
         return {}
     previsions, evaluation, categories = resultat
-    for table in (evaluation, categories):
-        for colonne in ("mae", "wape_pourcent", "biais_pourcent"):
-            table[colonne] = table[colonne].astype(float).round(2)
-    return {"analyse_prevision_ventes": previsions, "analyse_prevision_evaluation": evaluation,
-            "analyse_prevision_categories": categories}
+    erreurs_arrondies = pl.col("mae", "wape_pourcent", "biais_pourcent").cast(pl.Float64).round(2)
+    return {"analyse_prevision_ventes": previsions,
+            "analyse_prevision_evaluation": evaluation.with_columns(erreurs_arrondies),
+            "analyse_prevision_categories": categories.with_columns(erreurs_arrondies)}
